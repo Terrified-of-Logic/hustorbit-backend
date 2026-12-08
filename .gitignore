@@ -1,0 +1,44 @@
+# Binaries and build output
+bin/
+dist/
+build/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/hustorbit-backend
+/main
+
+# Test binaries and coverage
+*.test
+*.out
+coverage.*
+cover.out
+cover.html
+
+# Dependency directories
+vendor/
+
+# Go workspace
+go.work
+go.work.sum
+
+# Editor and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Local env and secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Logs and runtime data
+*.log
+logs/
+tmp/
