@@ -11,12 +11,17 @@ import (
 
 // Config holds every setting the server needs at startup.
 type Config struct {
-	Env            string
-	Host           string
-	Port           int
-	ReadTimeout    time.Duration
-	WriteTimeout   time.Duration
-	ShutdownPeriod time.Duration
+	Env                  string
+	Host                 string
+	Port                 int
+	DatabasePath         string
+	JWTSecret            string
+	BingyanBaseURL       string
+	BingyanEncryptionKey string
+	AI                   AIConfig
+	ReadTimeout          time.Duration
+	WriteTimeout         time.Duration
+	ShutdownPeriod       time.Duration
 }
 
 // Load reads the environment and returns a validated Config.
@@ -41,14 +46,23 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	ai, err := loadAIConfig()
+	if err != nil {
+		return Config{}, err
+	}
 
 	return Config{
-		Env:            envString("APP_ENV", "development"),
-		Host:           envString("HOST", ""),
-		Port:           port,
-		ReadTimeout:    readTimeout,
-		WriteTimeout:   writeTimeout,
-		ShutdownPeriod: shutdownPeriod,
+		Env:                  envString("APP_ENV", "development"),
+		Host:                 envString("HOST", ""),
+		Port:                 port,
+		DatabasePath:         envString("DATABASE_PATH", "data/hustorbit.db"),
+		JWTSecret:            os.Getenv("JWT_SECRET"),
+		BingyanBaseURL:       envString("BINGYAN_BASE_URL", "https://open-api.bingyan.net"),
+		BingyanEncryptionKey: os.Getenv("BINGYAN_ENCRYPTION_KEY"),
+		AI:                   ai,
+		ReadTimeout:          readTimeout,
+		WriteTimeout:         writeTimeout,
+		ShutdownPeriod:       shutdownPeriod,
 	}, nil
 }
 

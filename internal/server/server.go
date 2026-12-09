@@ -2,33 +2,123 @@
 package server
 
 import (
+	"crypto/rand"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
+	"hustorbit-backend/internal/agent"
+	"hustorbit-backend/internal/bingyan"
 	"hustorbit-backend/internal/config"
+	"hustorbit-backend/internal/store"
 )
 
-// New builds the HTTP server with all routes mounted.
-func New(cfg config.Config, logger *slog.Logger) *http.Server {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", health)
-	mux.HandleFunc("GET /api/v1/ping", ping)
+type Server struct {
+	*http.Server
+	api *api
+}
 
-	return &http.Server{
+// New builds the HTTP server with all routes mounted.
+func New(cfg config.Config, logger *slog.Logger, database *store.Store) (*Server, error) {
+	key := []byte(cfg.JWTSecret)
+	if len(key) == 0 && (cfg.Env == "" || cfg.Env == "development") {
+		key = make([]byte, 32)
+		rand.Read(key)
+	}
+	if len(key) < 32 {
+		return nil, errors.New("JWT_SECRET must be at least 32 bytes")
+	}
+	upstream, err := bingyan.New(database, cfg.BingyanBaseURL, cfg.BingyanEncryptionKey)
+	if err != nil {
+		return nil, err
+	}
+	assistant, err := agent.New(cfg.AI.APIKey, cfg.AI.Endpoint)
+	if err != nil {
+		return nil, err
+	}
+	api := &api{store: database, logger: logger, signingKey: key, secureCookies: cfg.Env != "development", bingyan: upstream, agent: assistant}
+	router := gin.New()
+	protection := http.NewCrossOriginProtection()
+	router.Use(requestLogger(logger), gin.CustomRecoveryWithWriter(io.Discard, api.recover))
+	router.Use(func(c *gin.Context) {
+		if err := protection.Check(c.Request); err != nil {
+			respondError(c, http.StatusForbidden, "FORBIDDEN", "不允许跨站请求")
+			return
+		}
+		c.Next()
+	})
+	router.Match([]string{http.MethodGet, http.MethodHead}, "/healthz", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+	router.Match([]string{http.MethodGet, http.MethodHead}, "/api/v1/ping", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"message": "pong"})
+	})
+	account := router.Group("/api/v1", privateResponse)
+	account.POST("/auth/register", api.register)
+	account.POST("/auth/login", api.login)
+	account.GET("/me", api.requireBearer, api.getMe)
+	account.PUT("/profile", api.requireBearer, api.saveProfile)
+	account.GET("/ai/consent", api.requireBearer, api.getAIConsent)
+	account.PUT("/ai/consent", api.requireBearer, api.saveAIConsent)
+	account.POST("/ai/chat", api.requireBearer, api.chat)
+	account.DELETE("/ai/chat/:sessionId", api.requireBearer, api.deleteAIChat)
+	account.GET("/profile/candidates", api.requireBearer, api.listProfileCandidates)
+	account.POST("/profile/candidates/:id/accept", api.requireBearer, api.acceptProfileCandidate)
+	account.DELETE("/profile/candidates/:id", api.requireBearer, api.rejectProfileCandidate)
+	account.GET("/competitions", api.requireBearer, api.listCompetitions)
+	account.GET("/competitions/:id", api.requireBearer, api.getCompetition)
+	account.GET("/favorites", api.requireBearer, api.listFavorites)
+	account.POST("/favorites/competitions/:id", api.requireBearer, api.updateFavorite)
+	account.DELETE("/favorites/competitions/:id", api.requireBearer, api.updateFavorite)
+	account.GET("/plans/:competitionId", api.requireBearer, api.getPlan)
+	account.PUT("/plans/:competitionId/tasks", api.requireBearer, api.savePlanTasks)
+	account.POST("/plans/:competitionId/acknowledge", api.requireBearer, api.acknowledgePlan)
+	account.GET("/curricula", api.requireBearer, api.listCurricula)
+	account.GET("/curricula/:id", api.requireBearer, api.getCurriculum)
+	account.POST("/curricula/select", api.requireBearer, api.selectCurriculum)
+	account.GET("/grades", api.requireBearer, api.listGrades)
+	account.POST("/grades", api.requireBearer, api.saveGrade)
+	account.PUT("/grades/:id", api.requireBearer, api.saveGrade)
+	account.DELETE("/grades/:id", api.requireBearer, api.deleteGrade)
+	account.GET("/academic/policies", api.requireBearer, api.listPolicies)
+	account.GET("/academic/policies/general", api.requireBearer, api.getGeneralPolicy)
+	account.GET("/scenarios", api.requireBearer, api.listScenarios)
+	account.POST("/scenarios", api.requireBearer, api.saveScenario)
+	account.PUT("/scenarios/:id", api.requireBearer, api.saveScenario)
+	account.DELETE("/scenarios/:id", api.requireBearer, api.deleteScenario)
+	api.registerBingyanRoutes(account)
+	account.GET("/courses", api.requireBearer, api.listCourses)
+	account.GET("/courses/:courseId/materials", api.requireBearer, api.courseMaterials)
+	account.GET("/courses/:courseId/evaluation", api.requireBearer, api.courseEvaluation)
+	account.GET("/courses/:courseId/credits", api.requireBearer, api.courseCredits)
+	account.POST("/courses/:courseId/credits/confirm", api.requireBearer, api.confirmCourseCredits)
+
+	account.POST("/auth/logout", api.logout)
+	account.GET("/auth/me", api.requireSession, api.legacyMe)
+	account.GET("/me/profile", api.requireSession, api.getProfile)
+	account.PUT("/me/profile", api.requireSession, api.putProfile)
+
+	return &Server{api: api, Server: &http.Server{
 		Addr:              cfg.Addr(),
-		Handler:           chain(mux, recoverer(logger), requestLogger(logger)),
+		Handler:           router,
 		ReadHeaderTimeout: cfg.ReadTimeout,
 		ReadTimeout:       cfg.ReadTimeout,
 		WriteTimeout:      cfg.WriteTimeout,
 		IdleTimeout:       60 * time.Second,
-	}
+	}}, nil
 }
 
-// chain applies middlewares so that the first one is outermost.
-func chain(h http.Handler, middlewares ...func(http.Handler) http.Handler) http.Handler {
-	for i := len(middlewares) - 1; i >= 0; i-- {
-		h = middlewares[i](h)
-	}
-	return h
+type api struct {
+	store         *store.Store
+	logger        *slog.Logger
+	signingKey    []byte
+	secureCookies bool
+	bingyan       *bingyan.Service
+	agent         *agent.Service
 }
+
+var beijing = time.FixedZone("Asia/Shanghai", 8*60*60)

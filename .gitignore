@@ -37,8 +37,13 @@ Thumbs.db
 .env.*
 *.pem
 *.key
+/config/ai.local.json
 
 # Logs and runtime data
 *.log
 logs/
 tmp/
+/data/
+*.db
+*.db-shm
+*.db-wal

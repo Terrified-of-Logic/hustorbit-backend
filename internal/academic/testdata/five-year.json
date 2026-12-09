@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 2,
+  "curricula": [
+    {
+      "id": "cur-test-five-year",
+      "college": "测试学院",
+      "major": "测试专业",
+      "version": "2026 级测试版",
+      "status": "published",
+      "coverage": "五年制接口测试数据",
+      "effectiveFrom": 2026,
+      "direction": "普通班",
+      "durationYears": 5,
+      "sourceUrl": "https://example.edu/curriculum",
+      "file": {
+        "path": "test.pdf",
+        "pages": "1–3",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "creditRequirements": {
+        "inClassMinCredits": 12,
+        "extracurricularRequiredMinCredits": 10,
+        "extracurricularElectiveMinCredits": 4,
+        "sourcePages": "1"
+      },
+      "modules": [
+        {
+          "id": "general-elective",
+          "name": "通识选修",
+          "requiredCredits": 8,
+          "courses": [
+            {"code": "TEST001", "name": "选修课示例", "credits": 2, "semester": 9, "semesterEnd": 10}
+          ]
+        },
+        {
+          "id": "practice",
+          "name": "集中实践",
+          "requiredCredits": 4,
+          "courses": []
+        }
+      ],
+      "electiveGroups": [
+        {
+          "id": "general-elective",
+          "name": "通识选修",
+          "minCredits": 8,
+          "options": [],
+          "scope": "通识选修课程",
+          "conditions": [
+            {
+              "id": "general-arts",
+              "name": "美育",
+              "minCredits": 2,
+              "minCourses": 1,
+              "options": ["TEST001"],
+              "sourcePages": "2"
+            }
+          ]
+        }
+      ],
+      "practice": [{"name": "集中实践示例", "credits": 4, "semester": 9, "semesterEnd": 10}],
+      "substitutions": [],
+      "verifiedAt": "2026-12-09"
+    }
+  ],
+  "policies": []
+}

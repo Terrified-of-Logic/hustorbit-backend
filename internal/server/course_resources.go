@@ -1,0 +1,163 @@
+package server
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"hustorbit-backend/internal/bingyan"
+	"hustorbit-backend/internal/store"
+)
+
+type materialItem struct {
+	ID            string    `json:"id"`
+	Title         string    `json:"title"`
+	URL           string    `json:"url"`
+	Category      string    `json:"category,omitempty"`
+	Tags          []string  `json:"tags"`
+	DownloadCount int       `json:"downloadCount"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+func (a *api) courseMaterials(c *gin.Context) {
+	page, errPage := strconv.Atoi(c.DefaultQuery("page", "1"))
+	size, errSize := strconv.Atoi(c.DefaultQuery("pageSize", "5"))
+	if errPage != nil || page < 1 || page > 1000 {
+		validationError(c, "page", "页码须在 1–1000 之间")
+		return
+	}
+	if errSize != nil || size < 1 || size > 20 {
+		validationError(c, "pageSize", "每页条数须在 1–20 之间")
+		return
+	}
+	binding, refs, ok := a.courseAccess(c)
+	if !ok {
+		return
+	}
+	name := refs[0].Name
+	query := url.Values{"q": {name}, "page": {strconv.Itoa(page)}, "page_size": {strconv.Itoa(size)}}
+	result, err := a.bingyan.Fetch(c.Request.Context(), binding, bingyan.WikiSearch, "", query.Encode())
+	copyBingyanHeaders(c, result.Headers)
+	if err != nil {
+		a.bingyanError(c, err)
+		return
+	}
+	data, err := decodeBingyan[bingyan.Page[bingyan.Material]](result)
+	if err != nil || data.Items == nil {
+		a.bingyanError(c, invalidBingyanResponse())
+		return
+	}
+	slices.SortStableFunc(data.Items, func(left, right bingyan.Material) int {
+		return materialMatch(name, right) - materialMatch(name, left)
+	})
+	items := make([]materialItem, 0, len(data.Items))
+	for _, material := range data.Items {
+		updatedAt, err := time.Parse(time.RFC3339, material.UpdatedAt)
+		if err != nil || strings.TrimSpace(material.ID) == "" || !isWebURL(material.URL) {
+			continue
+		}
+		items = append(items, materialItem{
+			ID: material.ID, Title: material.Title, URL: material.URL, Category: material.Category.Name,
+			Tags: listOrEmpty(material.Tags), DownloadCount: material.DownloadCount, UpdatedAt: updatedAt.In(beijing),
+		})
+	}
+	if result.Notice != nil {
+		c.Header("X-Hustorbit-Stale", "true")
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items, "page": page, "pageSize": size, "hasMore": data.HasMore})
+}
+
+func isWebURL(value string) bool {
+	parsed, err := url.Parse(value)
+	return err == nil && (parsed.Scheme == "https" || parsed.Scheme == "http") &&
+		parsed.Hostname() != "" && parsed.User == nil
+}
+
+func materialMatch(name string, item bingyan.Material) int {
+	normalized := normalizedCourseName(name)
+	if normalizedCourseName(item.Category.Name) == normalized ||
+		slices.ContainsFunc(item.Category.Aliases, func(value string) bool {
+			return normalizedCourseName(value) == normalized
+		}) {
+		return 3
+	}
+	if slices.ContainsFunc(item.Tags, func(value string) bool { return normalizedCourseName(value) == normalized }) {
+		return 2
+	}
+	if strings.Contains(normalizedCourseName(item.Title), normalized) {
+		return 1
+	}
+	return 0
+}
+
+type evaluationReview struct {
+	ID             string    `json:"id"`
+	Rating         string    `json:"rating"`
+	Content        string    `json:"content"`
+	Author         string    `json:"author"`
+	Anonymous      bool      `json:"anonymous"`
+	FinalExamIntel bool      `json:"finalExamIntel"`
+	Likes          int       `json:"likes"`
+	ReplyCount     int       `json:"replyCount"`
+	Time           time.Time `json:"time"`
+}
+
+func (a *api) fetchCourseDetail(ctx context.Context, binding store.BingyanBinding, ref store.CourseRef) (bingyan.Detail, bingyan.Result, error) {
+	query := url.Values{"name": {ref.Name}}
+	if ref.Teacher != "" {
+		query.Set("teacher", ref.Teacher)
+	}
+	result, err := a.bingyan.Fetch(ctx, binding, bingyan.CourseDetail, "", query.Encode())
+	if err != nil {
+		return bingyan.Detail{}, result, err
+	}
+	detail, err := decodeBingyan[bingyan.Detail](result)
+	if err == nil && strings.TrimSpace(detail.Name) == "" {
+		err = invalidBingyanResponse()
+	}
+	return detail, result, err
+}
+
+func (a *api) courseEvaluation(c *gin.Context) {
+	binding, refs, ok := a.courseAccess(c)
+	if !ok {
+		return
+	}
+	detail, result, err := a.fetchCourseDetail(c.Request.Context(), binding, refs[0])
+	copyBingyanHeaders(c, result.Headers)
+	if err != nil {
+		a.bingyanError(c, err)
+		return
+	}
+	ratings := map[string]int{"很赞": 0, "一般": 0, "糟糕": 0, "没听": 0}
+	for rating := range ratings {
+		ratings[rating] = detail.Ratings[rating]
+	}
+	reviews := make([]evaluationReview, 0, min(len(detail.Reviews), 20))
+	for _, review := range detail.Reviews {
+		if len(reviews) == 20 {
+			break
+		}
+		when, err := time.Parse(time.RFC3339, review.Time)
+		if _, validRating := ratings[review.Rating]; err != nil || !validRating {
+			continue
+		}
+		reviews = append(reviews, evaluationReview{ID: review.ID, Rating: review.Rating, Content: review.Content,
+			Author: review.Author, Anonymous: review.Anonymous, FinalExamIntel: review.FinalExamIntel,
+			Likes: review.Likes, ReplyCount: review.ReplyCount, Time: when.In(beijing)})
+	}
+	if result.Notice != nil {
+		c.Header("X-Hustorbit-Stale", "true")
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"name": detail.Name, "teacher": detail.Teacher, "quality": detail.Quality, "reviewCount": detail.ReviewCount,
+		"completionCount": detail.CompletionCount, "ratings": ratings, "reviews": reviews,
+		"cachedAt": result.FetchedAt.In(beijing),
+	})
+}

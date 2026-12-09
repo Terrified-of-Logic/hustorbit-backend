@@ -1,0 +1,123 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"hustorbit-backend/internal/agent"
+	"hustorbit-backend/internal/store"
+)
+
+var errExtractionCanceled = errors.New("profile extraction canceled")
+
+// RunProfileExtraction runs one worker until the server context is canceled.
+func (s *Server) RunProfileExtraction(ctx context.Context) {
+	a := s.api
+	if a.agent == nil {
+		return
+	}
+	for ctx.Err() == nil {
+		processed, err := a.processExtraction(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			a.logger.Error("profile extraction queue operation failed")
+		}
+		if processed && err == nil {
+			continue
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (a *api) processExtraction(ctx context.Context) (bool, error) {
+	job, err := a.store.ClaimProfileExtraction(ctx, time.Now())
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	fields, err := a.agent.ExtractProfile(ctx, job.ID, job.Message, func(ctx context.Context) error {
+		active, err := a.store.ProfileExtractionActive(ctx, job)
+		if err == nil && !active {
+			return errExtractionCanceled
+		}
+		return err
+	})
+	if errors.Is(err, errExtractionCanceled) || ctx.Err() != nil {
+		return true, nil
+	}
+	if err != nil {
+		if !errors.Is(err, agent.ErrBusy) {
+			a.logger.Warn("profile extraction model call failed", "attempt", job.Attempt)
+		}
+		return true, a.store.FailProfileExtraction(ctx, job, !errors.Is(err, agent.ErrRejected), time.Now())
+	}
+	items := make([]store.ExtractedPreference, 0, len(fields))
+	for _, field := range fields {
+		items = append(items, store.ExtractedPreference{Field: field.Field, Value: field.Value})
+	}
+	return true, a.store.FinishProfileExtraction(ctx, job, items)
+}
+
+func (a *api) deleteAIChat(c *gin.Context) {
+	id := c.Param("sessionId")
+	if !aiSessionID.MatchString(id) {
+		validationError(c, "sessionId", "会话标识不合法")
+		return
+	}
+	if err := a.store.CancelSessionExtraction(c.Request.Context(), currentUser(c).ID, id); err != nil {
+		a.fail(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (a *api) listProfileCandidates(c *gin.Context) {
+	items, err := a.store.ProfileCandidates(c.Request.Context(), currentUser(c).ID)
+	if err != nil {
+		a.fail(c, err)
+		return
+	}
+	for i := range items {
+		items[i].CreatedAt = items[i].CreatedAt.In(beijing)
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items})
+}
+
+func (a *api) acceptProfileCandidate(c *gin.Context) {
+	profile, err := a.store.AcceptProfileCandidate(c.Request.Context(), currentUser(c).ID, c.Param("id"))
+	switch {
+	case err == nil:
+		c.JSON(http.StatusOK, profileOf(profile))
+	case errors.Is(err, sql.ErrNoRows):
+		respondError(c, http.StatusNotFound, "NOT_FOUND", "画像候选不存在")
+	case errors.Is(err, store.ErrCandidateConflict):
+		respondError(c, http.StatusConflict, "PROFILE_CANDIDATE_CONFLICT", "该字段已被修改，请核对当前画像")
+	case errors.Is(err, store.ErrProfileRequired):
+		respondError(c, http.StatusConflict, "PROFILE_REQUIRED", "请先填写基础画像")
+	default:
+		a.fail(c, err)
+	}
+}
+
+func (a *api) rejectProfileCandidate(c *gin.Context) {
+	err := a.store.RejectProfileCandidate(c.Request.Context(), currentUser(c).ID, c.Param("id"))
+	if a.academicError(c, err, "画像候选不存在") {
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
