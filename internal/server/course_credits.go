@@ -150,10 +150,14 @@ func (data creditContext) curriculumCandidates(ref store.CourseRef, codes map[st
 	name := normalizedCourseName(ref.Name)
 	for _, module := range data.curriculum.Modules {
 		for _, course := range module.Courses {
-			if seen[course.Code] || !validCredits(course.Credits) {
+			key := course.CourseKey
+			if key == "" {
+				key = course.Code
+			}
+			if course.CrossListed || seen[key] || !validCredits(course.Credits) {
 				continue
 			}
-			seen[course.Code] = true
+			seen[key] = true
 			candidate := creditCandidate{Value: course.Credits, Source: "curriculum",
 				Basis: data.curriculum.Version + "培养方案：" + course.Name + "（" + course.Code + "）"}
 			if codes[course.Code] {

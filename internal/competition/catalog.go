@@ -14,30 +14,31 @@ import (
 )
 
 type Edition struct {
-	SchemaVersion     int      `json:"schema_version"`
-	ID                string   `json:"edition_id"`
-	CompetitionID     string   `json:"competition_id"`
-	Name              string   `json:"name"`
-	Label             string   `json:"edition"`
-	Level             string   `json:"level"`
-	PublicationStatus string   `json:"publication_status"`
-	VerifiedOn        string   `json:"verified_on"`
-	Description       string   `json:"description"`
-	Eligibility       string   `json:"eligibility"`
-	TeamMode          string   `json:"team_mode"`
-	Aliases           []string `json:"aliases"`
-	Organizers        []string `json:"organizers"`
-	Topics            []string `json:"topics"`
-	Tracks            []Track  `json:"tracks"`
-	Sources           []Source `json:"sources"`
-	Windows           []Window `json:"windows"`
-	Awards            []Award  `json:"awards,omitempty"`
-	EditionYear       int      `json:"edition_year,omitempty"`
-	Category          string   `json:"category,omitempty"`
-	EligibleGrades    []string `json:"eligible_grades,omitempty"`
-	EventStart        string   `json:"event_start,omitempty"`
-	EventEnd          string   `json:"event_end,omitempty"`
-	PrepWeeks         *int     `json:"prep_weeks,omitempty"`
+	SchemaVersion     int           `json:"schema_version"`
+	ID                string        `json:"edition_id"`
+	CompetitionID     string        `json:"competition_id"`
+	Name              string        `json:"name"`
+	Label             string        `json:"edition"`
+	Level             string        `json:"level"`
+	PublicationStatus string        `json:"publication_status"`
+	VerifiedOn        string        `json:"verified_on"`
+	Description       string        `json:"description"`
+	Eligibility       string        `json:"eligibility"`
+	TeamMode          string        `json:"team_mode"`
+	Aliases           []string      `json:"aliases"`
+	Organizers        []string      `json:"organizers"`
+	Topics            []string      `json:"topics"`
+	Tracks            []Track       `json:"tracks"`
+	Sources           []Source      `json:"sources"`
+	Windows           []Window      `json:"windows"`
+	Recognitions      []Recognition `json:"recognitions,omitempty"`
+	Awards            []Award       `json:"awards,omitempty"`
+	EditionYear       int           `json:"edition_year,omitempty"`
+	Category          string        `json:"category,omitempty"`
+	EligibleGrades    []string      `json:"eligible_grades,omitempty"`
+	EventStart        string        `json:"event_start,omitempty"`
+	EventEnd          string        `json:"event_end,omitempty"`
+	PrepWeeks         *int          `json:"prep_weeks,omitempty"`
 }
 
 type Track struct {
@@ -74,6 +75,31 @@ type Award struct {
 	TrackID  string `json:"track_id,omitempty"`
 	SourceID string `json:"source_id"`
 	Team     string `json:"team,omitempty"`
+}
+
+type Recognition struct {
+	ID                    string            `json:"id"`
+	College               string            `json:"college"`
+	Majors                []string          `json:"majors,omitempty"`
+	Cohort                int               `json:"cohort"`
+	Track                 string            `json:"track,omitempty"`
+	AwardLevel            string            `json:"awardLevel,omitempty"`
+	MemberOrder           string            `json:"memberOrder,omitempty"`
+	Score                 *float64          `json:"score,omitempty"`
+	Cap                   *float64          `json:"cap,omitempty"`
+	Status                string            `json:"status"`
+	Conditions            []string          `json:"conditions,omitempty"`
+	MutuallyExclusiveWith []string          `json:"mutuallyExclusiveWith,omitempty"`
+	Clause                RecognitionClause `json:"clause"`
+	PublishedYear         int               `json:"publishedYear"`
+}
+
+type RecognitionClause struct {
+	SourceID  string `json:"sourceId"`
+	Section   string `json:"section,omitempty"`
+	Page      int    `json:"page,omitempty"`
+	Quote     string `json:"quote,omitempty"`
+	SourceURL string `json:"sourceUrl"`
 }
 
 var slug = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
@@ -166,6 +192,22 @@ func (e Edition) validate() error {
 			return fmt.Errorf("source %q has an invalid publication date", source.ID)
 		}
 		sources[source.ID] = true
+	}
+	recognitions := make(map[string]bool, len(e.Recognitions))
+	for _, rule := range e.Recognitions {
+		if !slug.MatchString(rule.ID) || recognitions[rule.ID] || strings.TrimSpace(rule.College) == "" ||
+			rule.Cohort < 1900 || rule.Cohort > 9999 || rule.PublishedYear < 1900 ||
+			rule.PublishedYear > rule.Cohort || rule.Clause.Page < 0 ||
+			!sources[rule.Clause.SourceID] || rule.Clause.SourceURL != "" ||
+			(rule.Clause.Section == "" && rule.Clause.Page == 0 && rule.Clause.Quote == "") {
+			return fmt.Errorf("recognition %q needs a unique ID, scoped cohort and cited clause", rule.ID)
+		}
+		switch rule.Status {
+		case "listed", "applicable", "excluded", "unverified":
+		default:
+			return fmt.Errorf("recognition %q has unsupported status %q", rule.ID, rule.Status)
+		}
+		recognitions[rule.ID] = true
 	}
 	tracks := make(map[string]bool, len(e.Tracks))
 	for _, track := range e.Tracks {

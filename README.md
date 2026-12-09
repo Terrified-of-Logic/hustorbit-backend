@@ -12,6 +12,28 @@ HOST=127.0.0.1 go run .
 
 默认监听 `8080`，数据保存在 `data/hustorbit.db`，可用 `DATABASE_PATH` 指定位置。部署时设置 `APP_ENV=production` 和至少 32 字节的随机 `JWT_SECRET`。开发环境未配置密钥时会在启动时生成临时密钥，重启后需重新登录。需要跨重启保留 JWT 时使用同一个 `JWT_SECRET`。
 
+## 前后端联调
+
+将 `hustorbit`、`hustorbit-backend` 和 `hustorbit-data` 放在同一目录。先在后端目录导入数据并启动服务。
+
+```sh
+go run . import-competitions --source-commit "$(git -C ../hustorbit-data rev-parse HEAD)" ../hustorbit-data/data/competitions
+go run . import-academic ../hustorbit-data/data/academic/bundle.json
+HOST=127.0.0.1 go run .
+```
+
+在另一个终端启动前端。
+
+```sh
+cd ../hustorbit
+pnpm install --frozen-lockfile
+pnpm dev --host 127.0.0.1 --strictPort
+```
+
+浏览器打开 [Hustorbit](http://127.0.0.1:5173/)，可从公开竞赛页开始，或注册后进入工作区。Vite 默认把 `/api` 代理到 `127.0.0.1:8080`，开发及构建预览均可通过 `HUSTORBIT_API_TARGET` 指定后端。正式部署时会从同一个站点读取前端构建文件和 `/api`，并为前端应用路由启用 SPA 回退。
+
+本地检查可在后端运行 `go test ./...` 和 `go vet ./...`，在前端运行 `pnpm test`、`pnpm typecheck` 和 `pnpm build`。冰岩和 AI 的配置见对应章节。
+
 ## 接口
 
 | 方法和路径 | 行为 |
@@ -22,8 +44,14 @@ HOST=127.0.0.1 go run .
 | `POST /api/v1/auth/login` | 接收相同字段，返回 `200` 和 `{token, account}` |
 | `GET /api/v1/me` | 返回账号、角色、画像、冰岩绑定状态、AI 同意和个性化设置。未建立画像时 `profile` 为 `null` |
 | `PUT /api/v1/profile` | 创建或完整替换当前账号画像，返回画像和字段确认信息 `meta` |
+| `POST /api/v1/profile/fields/:field/revert` | 恢复某项偏好此前的值，并返回更新后的画像 |
+| `PUT /api/v1/profile/personalization` | 更新个性化推荐与 AI 上下文开关 |
+| `GET /api/v1/content/competitions` | 查看公开竞赛 |
+| `GET /api/v1/content/competitions/:id` | 查看赛事详情和官方来源 |
+| `GET /api/v1/content/curricula/:college` | 查看已发布培养方案 |
+| `GET /api/v1/content/policies/:college` | 查看已发布推免口径 |
 
-注册和登录签发 7 天有效的 JWT。其余本批接口使用 `Authorization: Bearer <token>`。前端通过同域 `/api` 访问，开发时可配置前端代理。JSON 写入使用 `Content-Type: application/json`。错误为 `{error: {code, message, details?, requestId}}`。
+注册和登录签发 7 天有效的 JWT。个人接口使用 `Authorization: Bearer <token>`。前端通过同域 `/api` 访问，开发时可配置前端代理。JSON 写入使用 `Content-Type: application/json`。错误为 `{error: {code, message, details?, requestId}}`。
 
 画像写入示例
 
@@ -95,11 +123,13 @@ JSON 数据可选补充 `edition_year`、`category`、`eligible_grades`、`event
 从 [hustorbit-data](https://github.com/Terrified-of-Logic/hustorbit-data) 获取培养方案 JSON，在后端目录校验和导入。
 
 ```sh
-go run . import-academic --dry-run ../hustorbit-data/data/academic/physics-pilot.json
-go run . import-academic ../hustorbit-data/data/academic/physics-pilot.json
+go run . import-academic --dry-run ../hustorbit-data/data/academic/bundle.json
+go run . import-academic ../hustorbit-data/data/academic/bundle.json
 ```
 
 `--dry-run` 只校验输入文件并输出数据条数。正式导入校验整份文件，再在一个 SQLite 事务按 ID 写入。重复导入相同内容时跳过更新。同一 ID 的新内容完整替换已有记录，未出现在文件中的 ID 保留。试点涵盖物理学院物理学普通班 **2026 级培养方案**与学院 **2027 届推免学业口径**。两者分别按入学年份、毕业届别查询。方案详情附原始 PDF 的页码和 SHA-256，学业口径附官方网页条款。
+
+v2 合并包包含长学制、选修子组和课外学分要求。待审核方案可以导入供校核，学生查询只展示已发布版本。旧版 v1 数据包仍可导入。
 
 ### 培养方案 JSON
 
@@ -125,6 +155,8 @@ go run . import-academic ../hustorbit-data/data/academic/physics-pilot.json
 | `GET` / `POST /api/v1/scenarios`、`PUT` / `DELETE /api/v1/scenarios/:id` | 查询和维护个人推演场景。预期分数按所选课程 ID 保存。 |
 
 成绩新增、实际修改和删除会在同一事务标记可能受影响的推演场景。通用估算视当前账号的成绩为基线。学院口径只在已核验学年范围、已确认画像及成绩学期能确定排除时跳过该场景；若成绩已关联场景中的课程，则仍标记。相同内容的成绩覆盖保持原状态。用户重新保存场景即确认使用当前基线，清除 `stale`。加权结果和学分进度由前端 `packages/rules` 计算。
+
+成绩 CSV 导入使用 `POST /api/v1/grades/import/preview` 和 `POST /api/v1/grades/import/commit`。请求体为 `{"csv":"…"}`，必填列为 `name,term,score,credits`，可选列为 `courseId,courseCode,category,retake`。提交时重新比对，重复项跳过，存在冲突或缺失字段时整批保留原状态。
 
 ## 冰岩与课程
 

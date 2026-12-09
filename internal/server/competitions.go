@@ -21,6 +21,8 @@ var editionYearPattern = regexp.MustCompile(`(?:19|20)[0-9]{2}`)
 var cursorIDPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 type competitionItem struct {
+	Status               string   `json:"status"`
+	EntryURL             string   `json:"entryUrl,omitempty"`
 	ID                   string   `json:"id"`
 	Name                 string   `json:"name"`
 	Edition              int      `json:"edition"`
@@ -94,7 +96,7 @@ func (a *api) listCompetitions(c *gin.Context) {
 			(team != "" && (!item.TeamModeKnown || item.TeamMode != team)) ||
 			(direction != "" && !slices.Contains(item.Direction, direction)) ||
 			(grade != "" && !slices.Contains(item.EligibleGrades, grade)) ||
-			(recognition != "" && recognition != "unverified") {
+			!matchesRecognition(edition.Edition, recognition, c.Query("college"), c.Query("cohort")) {
 			continue
 		}
 		group := competitionGroupIndex(edition.Edition, now)
@@ -160,6 +162,8 @@ func toCompetitionItem(edition competition.Edition, now time.Time) (competitionI
 	end, deadline := registrationDate(entry.ClosesAt, true)
 	return competitionItem{
 		ID: edition.ID, Name: edition.Name, Edition: year, Level: level,
+		Status:   [...]string{"open", "upcoming", "unannounced", "closed"}[competitionGroupIndex(edition, now)],
+		EntryURL: entry.RegistrationURL,
 		Category: edition.Category, Organizer: strings.Join(edition.Organizers, "、"),
 		RegistrationStart: start, RegistrationEnd: end, DeadlineTime: deadline,
 		EventStart: knownString(edition.EventStart), EventEnd: knownString(edition.EventEnd),
@@ -247,10 +251,12 @@ func (a *api) getCompetition(c *gin.Context) {
 		if visible {
 			c.JSON(http.StatusOK, struct {
 				competitionItem
-				Nodes   []competitionNode   `json:"nodes"`
-				Sources []competitionSource `json:"sources"`
-				Results []competitionResult `json:"results"`
-			}{item, competitionNodes(record.Edition), competitionSources(record.Edition), competitionResults(family)})
+				Description string              `json:"description"`
+				Eligibility string              `json:"eligibility"`
+				Nodes       []competitionNode   `json:"nodes"`
+				Sources     []competitionSource `json:"sources"`
+				Results     []competitionResult `json:"results"`
+			}{item, record.Description, record.Eligibility, competitionNodes(record.Edition), competitionSources(record.Edition), competitionResults(family)})
 			return
 		}
 	}

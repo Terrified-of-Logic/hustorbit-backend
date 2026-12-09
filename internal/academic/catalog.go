@@ -87,6 +87,7 @@ func (c Curriculum) validate(schemaVersion int) error {
 			value *float64
 		}{
 			{"inClassMinCredits", credits.InClassMinCredits},
+			{"totalMinCredits", credits.TotalMinCredits},
 			{"extracurricularRequiredMinCredits", credits.ExtracurricularRequiredMinCredits},
 			{"extracurricularElectiveMinCredits", credits.ExtracurricularElectiveMinCredits},
 		}
@@ -112,13 +113,24 @@ func (c Curriculum) validate(schemaVersion int) error {
 		}
 		ids[module.ID] = true
 		for _, course := range module.Courses {
-			if !textValues(course.Code, course.Name) || !validCredits(course.Credits) {
+			if (!textValues(course.Code) && (schemaVersion == 1 || !textValues(course.CourseKey))) || !textValues(course.Name) || !validCredits(course.Credits) {
 				return fmt.Errorf("invalid course %q", course.Code)
 			}
-			if !validSemesterRange(course.Semester, course.SemesterEnd, years) {
+			unpublishedSemester := schemaVersion == 2 && course.Semester == 0 && course.SemesterEnd == 0 && course.SemesterStatus == "not_published"
+			if !unpublishedSemester && !validSemesterRange(course.Semester, course.SemesterEnd, years) {
 				return fmt.Errorf("course %q: invalid semester range for %d-year curriculum", course.Code, years)
 			}
-			codes[course.Code] = true
+			if course.Code != "" {
+				codes[course.Code] = true
+			}
+			if course.CourseKey != "" {
+				codes[course.CourseKey] = true
+			}
+			for _, semester := range course.SemesterList {
+				if semester < course.Semester || semester > max(course.Semester, course.SemesterEnd) || semester == 0 {
+					return fmt.Errorf("course %q: semesterList lies outside the declared range", course.Code)
+				}
+			}
 		}
 	}
 	clear(ids)
@@ -154,9 +166,17 @@ func (g ElectiveGroup) validate(schemaVersion int, codes, ids map[string]bool) e
 		return fmt.Errorf("elective group %q: minCourses, scope and conditions require schemaVersion 2", g.ID)
 	}
 	ids[g.ID] = true
-	for _, code := range g.Options {
+	for _, code := range append(append([]string{}, g.Options...), g.OptionKeys...) {
 		if !codes[code] {
 			return fmt.Errorf("elective group %q references missing course %q", g.ID, code)
+		}
+	}
+	for _, subgroup := range g.Subgroups {
+		if schemaVersion == 1 {
+			return fmt.Errorf("elective group %q: subgroups require schemaVersion 2", g.ID)
+		}
+		if err := subgroup.validate(schemaVersion, codes, make(map[string]bool)); err != nil {
+			return fmt.Errorf("elective group %q: %w", g.ID, err)
 		}
 	}
 	for _, condition := range g.Conditions {

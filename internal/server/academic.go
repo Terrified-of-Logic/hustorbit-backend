@@ -122,6 +122,7 @@ func (a *api) saveGrade(c *gin.Context) {
 		Credits    *float64 `json:"credits"`
 		CourseCode string   `json:"courseCode"`
 		Retake     bool     `json:"retake"`
+		Category   string   `json:"category"`
 	}
 	if !readJSON(c, &input) {
 		return
@@ -140,13 +141,18 @@ func (a *api) saveGrade(c *gin.Context) {
 	if input.Credits == nil || *input.Credits < 0.5 || *input.Credits > 10 {
 		fields["credits"] = "请输入 0.5–10 的学分"
 	}
+	switch input.Category {
+	case "", "必修", "限选", "任选", "实践":
+	default:
+		fields["category"] = "请选择有效课程类别"
+	}
 	if len(fields) != 0 {
 		writeError(c, http.StatusBadRequest, "VALIDATION_FAILED", "成绩字段不合法", gin.H{"fields": fields})
 		return
 	}
 	id := c.Param("id")
 	item, err := a.store.SaveGrade(c.Request.Context(), currentUser(c).ID, id, academic.GradeInput{
-		Name: name, Term: term, Score: *input.Score, Credits: *input.Credits, Retake: input.Retake,
+		Name: name, Term: term, Score: *input.Score, Credits: *input.Credits, Retake: input.Retake, Category: input.Category,
 		CourseID: strings.TrimSpace(input.CourseID), CourseCode: strings.TrimSpace(input.CourseCode),
 	})
 	if a.academicError(c, err, "成绩记录不存在") {

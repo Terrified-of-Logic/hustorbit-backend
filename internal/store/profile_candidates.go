@@ -81,22 +81,7 @@ func (s *Store) AcceptProfileCandidate(ctx context.Context, userID int64, id str
 	if !profile.ProfilePreferences.applyCandidate(field, json.RawMessage(value), false) {
 		return Profile{}, ErrCandidateConflict
 	}
-	if profile.FieldMeta == nil {
-		profile.FieldMeta = make(map[string]ProfileFieldMeta)
-	}
-	now := time.Now()
-	profile.FieldMeta[field] = ProfileFieldMeta{Source: "ai", ConfirmedAt: now, Version: profile.Version + 1}
-	preferences, err := json.Marshal(profile.ProfilePreferences)
-	if err != nil {
-		return Profile{}, err
-	}
-	meta, err := json.Marshal(profile.FieldMeta)
-	if err != nil {
-		return Profile{}, err
-	}
-	profile, err = scanProfile(tx.QueryRowContext(ctx, `UPDATE student_profiles
-		SET preferences_json = ?, field_meta_json = ?, version = version + 1, updated_at = ? WHERE user_id = ?
-		RETURNING `+profileColumns, string(preferences), string(meta), now.UnixMilli(), userID))
+	profile, err = updateProfilePreferences(ctx, tx, userID, profile, field, "ai")
 	if err != nil {
 		return Profile{}, err
 	}

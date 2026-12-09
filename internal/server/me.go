@@ -230,3 +230,40 @@ func listOrEmpty(values []string) []string {
 	}
 	return values
 }
+
+func (a *api) revertProfilePreference(c *gin.Context) {
+	field := c.Param("field")
+	if !store.IsRevertibleProfileField(field) {
+		validationError(c, "field", "请选择可撤销的画像偏好字段")
+		return
+	}
+	profile, value, previousValue, err := a.store.RevertProfilePreference(c.Request.Context(), currentUser(c).ID, field)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		respondError(c, http.StatusNotFound, "NOT_FOUND", "还未填写画像")
+	case errors.Is(err, store.ErrNoProfileRevision):
+		respondError(c, http.StatusConflict, "PROFILE_NO_REVISION", "该字段没有可恢复的历史值")
+	case err != nil:
+		a.fail(c, err)
+	default:
+		c.JSON(http.StatusOK, gin.H{"field": field, "value": value, "previousValue": previousValue, "profile": profileOf(profile)})
+	}
+}
+
+func (a *api) setPersonalization(c *gin.Context) {
+	var input struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if !readJSON(c, &input) {
+		return
+	}
+	if input.Enabled == nil {
+		validationError(c, "enabled", "请选择是否开启个性化")
+		return
+	}
+	if err := a.store.SetPersonalization(c.Request.Context(), currentUser(c).ID, *input.Enabled); err != nil {
+		a.fail(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}

@@ -10,10 +10,16 @@ import (
 	"hustorbit-backend/internal/academic"
 )
 
-const gradeColumns = "id, course_id, name, term, score, credits, course_code, retake, source, confirmed_at"
+const gradeColumns = "id, course_id, name, term, score, credits, course_code, retake, source, confirmed_at, category"
 
 func (s *Store) Grades(ctx context.Context, userID int64) ([]academic.GradeRecord, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT "+gradeColumns+
+	return listGrades(ctx, s.db, userID)
+}
+
+func listGrades(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, userID int64) ([]academic.GradeRecord, error) {
+	rows, err := db.QueryContext(ctx, "SELECT "+gradeColumns+
 		" FROM academic_grades WHERE user_id = ? ORDER BY term DESC, confirmed_at DESC, id", userID)
 	if err != nil {
 		return nil, err
@@ -40,11 +46,7 @@ func (s *Store) SaveGrade(ctx context.Context, userID int64, id string, input ac
 	var row *sql.Row
 	var previous academic.GradeRecord
 	if id == "" {
-		id = "gr_" + rand.Text()
-		row = tx.QueryRowContext(ctx, `INSERT INTO academic_grades
-			(user_id, id, course_id, name, term, score, credits, course_code, retake, source, confirmed_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?) RETURNING `+gradeColumns,
-			userID, id, input.CourseID, input.Name, input.Term, input.Score, input.Credits, input.CourseCode, input.Retake, now)
+		row = insertGrade(ctx, tx, userID, input, "manual", now)
 	} else {
 		previous, err = scanGrade(tx.QueryRowContext(ctx, "SELECT "+gradeColumns+
 			" FROM academic_grades WHERE user_id = ? AND id = ?", userID, id))
@@ -55,8 +57,8 @@ func (s *Store) SaveGrade(ctx context.Context, userID int64, id string, input ac
 			return previous, nil
 		}
 		row = tx.QueryRowContext(ctx, `UPDATE academic_grades SET course_id = ?, name = ?, term = ?, score = ?,
-			credits = ?, course_code = ?, retake = ?, confirmed_at = ? WHERE user_id = ? AND id = ? RETURNING `+gradeColumns,
-			input.CourseID, input.Name, input.Term, input.Score, input.Credits, input.CourseCode, input.Retake, now, userID, id)
+			credits = ?, course_code = ?, retake = ?, confirmed_at = ?, category = ? WHERE user_id = ? AND id = ? RETURNING `+gradeColumns,
+			input.CourseID, input.Name, input.Term, input.Score, input.Credits, input.CourseCode, input.Retake, now, input.Category, userID, id)
 	}
 	saved, err := scanGrade(row)
 	if err != nil {
@@ -74,6 +76,14 @@ func (s *Store) SaveGrade(ctx context.Context, userID int64, id string, input ac
 		return academic.GradeRecord{}, err
 	}
 	return saved, nil
+}
+
+func insertGrade(ctx context.Context, tx *sql.Tx, userID int64, input academic.GradeInput, source string, now int64) *sql.Row {
+	return tx.QueryRowContext(ctx, `INSERT INTO academic_grades
+		(user_id, id, course_id, name, term, score, credits, course_code, retake, source, confirmed_at, category)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING `+gradeColumns,
+		userID, "gr_"+rand.Text(), input.CourseID, input.Name, input.Term, input.Score,
+		input.Credits, input.CourseCode, input.Retake, source, now, input.Category)
 }
 
 func (s *Store) DeleteGrade(ctx context.Context, userID int64, id string) error {
@@ -97,7 +107,7 @@ func scanGrade(row interface{ Scan(...any) error }) (academic.GradeRecord, error
 	var item academic.GradeRecord
 	var confirmedAt int64
 	err := row.Scan(&item.ID, &item.CourseID, &item.Name, &item.Term, &item.Score,
-		&item.Credits, &item.CourseCode, &item.Retake, &item.Source, &confirmedAt)
+		&item.Credits, &item.CourseCode, &item.Retake, &item.Source, &confirmedAt, &item.Category)
 	item.ConfirmedAt = time.UnixMilli(confirmedAt)
 	return item, err
 }

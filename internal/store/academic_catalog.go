@@ -145,3 +145,26 @@ func (s *Store) GeneralPolicy(ctx context.Context) (academic.Policy, error) {
 	err = json.Unmarshal(data, &item)
 	return item, err
 }
+
+// PublicCurricula returns the complete published versions for a college.
+func (s *Store) PublicCurricula(ctx context.Context, college string) ([]academic.Curriculum, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT payload FROM academic_curricula
+		WHERE college = ? AND status = 'published' ORDER BY enrollment_year DESC, major, direction, id`, college)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]academic.Curriculum, 0)
+	for rows.Next() {
+		var item academic.Curriculum
+		var data []byte
+		if err := rows.Scan(&data); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(data, &item); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}

@@ -68,3 +68,13 @@ func scanAISettings(row *sql.Row) (AISettings, error) {
 		&settings.Consent.ExtractProfile)
 	return settings, err
 }
+
+func (s *Store) SetPersonalization(ctx context.Context, userID int64, enabled bool) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO ai_consent
+		(user_id, share_profile, share_courses, share_grades, share_schedule, personalization, version)
+		VALUES (?, 0, 0, 0, 0, ?, 1)
+		ON CONFLICT (user_id) DO UPDATE SET
+			version = ai_consent.version + (ai_consent.personalization <> excluded.personalization),
+			personalization = excluded.personalization`, userID, enabled)
+	return err
+}
