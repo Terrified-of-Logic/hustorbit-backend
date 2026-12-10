@@ -113,6 +113,36 @@ func (s *Store) SetRole(ctx context.Context, nickname, role string) error {
 	return requireAffected(s.db.ExecContext(ctx, "UPDATE users SET role = ? WHERE username = ? COLLATE NOCASE", role, nickname))
 }
 
+// ChangePassword 校验旧密码后写入新密码，并让此前签发的所有 token 失效。
+// 返回的 validAfter 是新的失效分界（Unix 秒），新 token 的签发时间必须不早于它。
+func (s *Store) ChangePassword(ctx context.Context, userID int64, current, next string) (validAfter int64, err error) {
+	if utf8.RuneCountInString(next) < 6 || len(next) > 72 {
+		return 0, ErrInvalidPassword
+	}
+	var hash []byte
+	if err := s.db.QueryRowContext(ctx, "SELECT password_hash FROM users WHERE id = ?", userID).Scan(&hash); err != nil {
+		return 0, err
+	}
+	if bcrypt.CompareHashAndPassword(hash, []byte(current)) != nil {
+		return 0, ErrCredentials
+	}
+	nextHash, err := bcrypt.GenerateFromPassword([]byte(next), bcrypt.DefaultCost)
+	if err != nil {
+		return 0, err
+	}
+	validAfter = time.Now().Unix()
+	_, err = s.db.ExecContext(ctx, "UPDATE users SET password_hash = ?, legacy_credentials = 0, tokens_valid_after = ? WHERE id = ?",
+		nextHash, validAfter, userID)
+	return validAfter, err
+}
+
+// TokensValidAfter 返回该用户 token 的最早有效签发时间（Unix 秒）。
+func (s *Store) TokensValidAfter(ctx context.Context, userID int64) (int64, error) {
+	var validAfter int64
+	err := s.db.QueryRowContext(ctx, "SELECT tokens_valid_after FROM users WHERE id = ?", userID).Scan(&validAfter)
+	return validAfter, err
+}
+
 func (s *Store) TokenRevoked(ctx context.Context, hash []byte) (bool, error) {
 	var revoked bool
 	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM revoked_tokens WHERE token_hash = ? AND expires_at > unixepoch())", hash).Scan(&revoked)

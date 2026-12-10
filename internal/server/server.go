@@ -40,7 +40,7 @@ func New(cfg config.Config, logger *slog.Logger, database *store.Store) (*Server
 	if err != nil {
 		return nil, err
 	}
-	api := &api{store: database, logger: logger, signingKey: key, secureCookies: cfg.Env != "development", bingyan: upstream, agent: assistant}
+	api := &api{store: database, logger: logger, signingKey: key, secureCookies: cfg.Env != "development", bingyan: upstream, agent: assistant, loginLimit: newLoginLimiter()}
 	router := gin.New()
 	protection := http.NewCrossOriginProtection()
 	router.Use(requestLogger(logger), gin.CustomRecoveryWithWriter(io.Discard, api.recover))
@@ -122,6 +122,7 @@ func New(cfg config.Config, logger *slog.Logger, database *store.Store) (*Server
 	account.DELETE("/courses/:courseId/credits/confirm", api.requireBearer, api.resetCourseCredit)
 
 	account.POST("/auth/logout", api.logout)
+	account.PUT("/auth/password", api.requireBearer, api.changePassword)
 	account.GET("/auth/me", api.requireSession, api.legacyMe)
 	account.GET("/me/profile", api.requireSession, api.getProfile)
 	account.PUT("/me/profile", api.requireSession, api.putProfile)
@@ -143,6 +144,7 @@ type api struct {
 	secureCookies bool
 	bingyan       *bingyan.Service
 	agent         *agent.Service
+	loginLimit    *loginLimiter
 }
 
 var beijing = time.FixedZone("Asia/Shanghai", 8*60*60)
