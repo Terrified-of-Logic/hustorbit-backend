@@ -68,7 +68,7 @@ func (s *Service) ExtractProfile(ctx context.Context, jobID, text string, checkC
 		return nil, nil, err
 	}
 	reply, err := s.complete(ctx, "profile-"+jobID,
-		[]message{{Role: "system", Content: extractProfilePrompt}, {Role: "user", Content: text}}, nil, true)
+		[]message{{Role: "system", Content: extractProfilePrompt}, {Role: "user", Content: text}}, nil, completionOptions{jsonMode: true})
 	if err != nil {
 		return nil, nil, err
 	}

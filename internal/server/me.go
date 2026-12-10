@@ -31,13 +31,16 @@ type profileInput struct {
 }
 
 type fieldMeta struct {
-	Source      string    `json:"source"`
-	ConfirmedAt time.Time `json:"confirmedAt"`
+	Source      string     `json:"source"`
+	ConfirmedAt *time.Time `json:"confirmedAt,omitempty"`
+	Automatic   bool       `json:"automatic,omitempty"`
+	UpdatedAt   *time.Time `json:"updatedAt,omitempty"`
 }
 
 type profileResponse struct {
 	profileInput
-	Meta map[string]fieldMeta `json:"meta"`
+	Meta    map[string]fieldMeta `json:"meta"`
+	Version int64                `json:"version"`
 }
 
 func (a *api) getMe(c *gin.Context) {
@@ -72,10 +75,14 @@ func (a *api) getMe(c *gin.Context) {
 }
 
 func (a *api) saveProfile(c *gin.Context) {
-	var input profileInput
-	if !readJSON(c, &input) {
+	var request struct {
+		profileInput
+		ProfileVersion *int64 `json:"profileVersion,omitempty"`
+	}
+	if !readJSON(c, &request) {
 		return
 	}
+	input := request.profileInput
 	input.College, input.Major = strings.TrimSpace(input.College), strings.TrimSpace(input.Major)
 	if fields := input.validation(); len(fields) != 0 {
 		writeError(c, http.StatusBadRequest, "VALIDATION_FAILED", "画像字段不合法", gin.H{"fields": fields})
@@ -89,7 +96,7 @@ func (a *api) saveProfile(c *gin.Context) {
 	}
 	saved, err := a.store.SaveProfile(c.Request.Context(), currentUser(c).ID, store.ProfileInput{
 		Department: input.College, Major: input.Major, EntryYear: input.EnrollmentYear,
-		GradeOverride: &grade, TargetRecommendationYear: &input.TargetCohort,
+		GradeOverride: &grade, TargetRecommendationYear: &input.TargetCohort, ExpectedVersion: request.ProfileVersion,
 		ProfilePreferences: store.ProfilePreferences{
 			Interests: listOrEmpty(input.Interests), CompetitionExperience: input.CompetitionExperience,
 			WeeklyHours: input.WeeklyHours, TeamPreference: input.TeamPreference,
@@ -97,6 +104,10 @@ func (a *api) saveProfile(c *gin.Context) {
 			WantsPostgraduateRecommendation: input.RecommendationIntent,
 		},
 	})
+	if errors.Is(err, store.ErrProfileChanged) {
+		respondError(c, http.StatusConflict, "PROFILE_CHANGED", "画像已有更新，请重试保存")
+		return
+	}
 	if err != nil {
 		a.fail(c, err)
 		return
@@ -147,7 +158,7 @@ func profileOf(p store.Profile) *profileResponse {
 		return nil
 	}
 	when := p.UpdatedAt.In(beijing)
-	userMeta := fieldMeta{Source: "user", ConfirmedAt: when}
+	userMeta := fieldMeta{Source: "user", ConfirmedAt: &when}
 	gradeMeta := userMeta
 	grade := 0
 	if p.GradeOverride != nil {
@@ -198,10 +209,15 @@ func profileOf(p store.Profile) *profileResponse {
 	}
 	for field, stored := range p.FieldMeta {
 		if _, present := meta[field]; present {
-			meta[field] = fieldMeta{Source: stored.Source, ConfirmedAt: stored.ConfirmedAt.In(beijing)}
+			when := stored.ConfirmedAt.In(beijing)
+			if stored.Automatic {
+				meta[field] = fieldMeta{Source: stored.Source, Automatic: true, UpdatedAt: &when}
+			} else {
+				meta[field] = fieldMeta{Source: stored.Source, ConfirmedAt: &when}
+			}
 		}
 	}
-	return &profileResponse{profileInput: input, Meta: meta}
+	return &profileResponse{profileInput: input, Meta: meta, Version: p.Version}
 }
 
 func validGrade(grade string) bool {

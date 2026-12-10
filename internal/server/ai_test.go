@@ -30,11 +30,12 @@ func TestAIConsentPersistence(t *testing.T) {
 	assertErrorCode(t, call(t, handler, "GET", aiConsentPath, "", "", 401), "AUTH_REQUIRED")
 	assertErrorCode(t, call(t, handler, "PUT", aiConsentPath, `{"shareProfile":true}`, alice, 400), "VALIDATION_FAILED")
 	assertErrorCode(t, call(t, handler, "POST", aiChatPath, `{"message":"测试"}`, alice, 503), "AI_UNAVAILABLE")
-	if consent := bodyAs[store.AIConsent](t, call(t, handler, "GET", aiConsentPath, "", alice, 200)); consent != (store.AIConsent{}) {
-		t.Fatalf("new account already opted in: %+v", consent)
+	defaultConsent := store.AIConsent{ShareProfile: true, ExtractProfile: true, AutoApplyProfile: true}
+	if consent := bodyAs[store.AIConsent](t, call(t, handler, "GET", aiConsentPath, "", alice, 200)); consent != defaultConsent {
+		t.Fatalf("unexpected new account defaults: %+v", consent)
 	}
 	const request = `{"shareProfile":true,"shareCourses":true,"shareGrades":false,"shareSchedule":true,"personalization":false}`
-	want := store.AIConsent{ShareProfile: true, ShareCourses: true, ShareSchedule: true}
+	want := store.AIConsent{ShareProfile: true, ShareCourses: true, ShareSchedule: true, ExtractProfile: true, AutoApplyProfile: true}
 	if consent := bodyAs[store.AIConsent](t, call(t, handler, "PUT", aiConsentPath, request, alice, 200)); consent != want {
 		t.Fatalf("consent = %+v, want %+v", consent, want)
 	}
@@ -49,11 +50,11 @@ func TestAIConsentPersistence(t *testing.T) {
 	if got := read(alice); got.Consent != want || got.Personalization {
 		t.Fatalf("settings not persisted in /me: %+v", got)
 	}
-	if got := read(bob); got.Consent != (store.AIConsent{}) {
+	if got := read(bob); got.Consent != defaultConsent {
 		t.Fatalf("another account's consent was exposed: %+v", got)
 	}
 	call(t, handler, "PUT", aiConsentPath, profileOnly, alice, 200)
-	if got := read(alice); got.Consent != (store.AIConsent{ShareProfile: true}) || got.Personalization {
+	if got := read(alice); got.Consent != defaultConsent || got.Personalization {
 		t.Fatalf("consent replacement changed personalization: %+v", got)
 	}
 }
@@ -138,6 +139,8 @@ func TestAgentUsesOnlyAuthorizedContext(t *testing.T) {
 		}
 		return first.session
 	}
+	call(t, srv.Handler, "PUT", aiConsentPath, disableExtraction, alice.Token, 200)
+	call(t, srv.Handler, "PUT", aiConsentPath, disableExtraction, bob.Token, 200)
 	defaultSession := reply(alice.Token, false)
 	call(t, srv.Handler, "PUT", aiConsentPath, profileOnly, alice.Token, 200)
 	if privateSession, bobSession := reply(alice.Token, true), reply(bob.Token, false); privateSession == defaultSession || privateSession == bobSession || defaultSession == bobSession {
@@ -146,7 +149,7 @@ func TestAgentUsesOnlyAuthorizedContext(t *testing.T) {
 	revocations <- func() {
 		user, err := db.UserByKey(t.Context(), alice.Account.ID)
 		if err == nil {
-			_, err = db.SaveAISettings(t.Context(), user.ID, store.AIConsent{}, nil, nil)
+			_, err = db.SaveAISettings(t.Context(), user.ID, store.AIConsent{}, nil, nil, nil)
 		}
 		if err != nil {
 			t.Errorf("revoke consent: %v", err)

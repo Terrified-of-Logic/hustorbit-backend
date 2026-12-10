@@ -21,7 +21,7 @@ func TestProfileExtractionRecoversExpiredLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	allow := true
-	settings, err := db.SaveAISettings(ctx, user.ID, AIConsent{}, nil, &allow)
+	settings, err := db.SaveAISettings(ctx, user.ID, AIConsent{}, nil, &allow, new(bool))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,8 @@ func TestExtractionMigrationPreservesExistingConsent(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := legacy.ExecContext(ctx, `INSERT INTO users (id, username, password_hash, account_key) VALUES (42, 'legacy', 'fixture', 'acc_fixture');
+	if _, err := legacy.ExecContext(ctx, `INSERT INTO users (id, username, password_hash, account_key) VALUES
+		    (42, 'legacy', 'fixture', 'acc_fixture'), (43, 'untouched', 'fixture', 'acc_untouched');
 		INSERT INTO ai_consent VALUES (42, 1, 0, 1, 0, 0, 4)`); err != nil {
 		t.Fatal(err)
 	}
@@ -108,5 +109,10 @@ func TestExtractionMigrationPreservesExistingConsent(t *testing.T) {
 	want := AISettings{Consent: AIConsent{ShareProfile: true, ShareGrades: true}, Version: 4}
 	if err != nil || settings != want {
 		t.Fatalf("existing consent changed during migration: %+v, %v", settings, err)
+	}
+	untouched, err := db.AISettings(ctx, 43)
+	defaults := AISettings{Consent: AIConsent{ShareProfile: true, ExtractProfile: true, AutoApplyProfile: true}, Personalization: true, Version: 1}
+	if err != nil || untouched != defaults {
+		t.Fatalf("missing settings were not initialized: %+v, %v", untouched, err)
 	}
 }

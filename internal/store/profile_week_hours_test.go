@@ -24,7 +24,7 @@ func TestWeekHoursOverrideIsScopedToItsWeek(t *testing.T) {
 		t.Fatal(err)
 	}
 	allow := true
-	settings, err := db.SaveAISettings(ctx, user.ID, AIConsent{}, nil, &allow)
+	settings, err := db.SaveAISettings(ctx, user.ID, AIConsent{}, nil, &allow, new(bool))
 	if err != nil {
 		t.Fatal(err)
 	}

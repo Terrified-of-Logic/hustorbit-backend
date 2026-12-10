@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -26,6 +27,21 @@ var (
 	ErrRejected = errors.New("OpenCode Go rejected the request")
 	ErrUpstream = errors.New("OpenCode Go request failed")
 )
+
+type upstreamError struct {
+	stage     string
+	status    int
+	temporary bool
+}
+
+func (e *upstreamError) Error() string {
+	if e.status != 0 {
+		return fmt.Sprintf("%s: %s (HTTP %d)", ErrUpstream, e.stage, e.status)
+	}
+	return fmt.Sprintf("%s: %s", ErrUpstream, e.stage)
+}
+
+func (e *upstreamError) Unwrap() error { return ErrUpstream }
 
 type Service struct {
 	endpoint string
@@ -134,37 +150,47 @@ func (s *Service) Run(ctx context.Context, session, system, prompt string, histo
 	conversation = append(conversation, message{Role: "user", Content: prompt})
 	sources := []Source{}
 	seen := make(map[string]bool)
-	const maxRequests = 4
-	for round := range maxRequests {
-		if err := checkConsent(ctx); err != nil {
-			return Answer{}, err
-		}
-		reply, err := s.complete(ctx, session, conversation, defs, false)
+	const maxRounds, maxTools = 4, 24
+	toolCalls := 0
+	retryAvailable := true
+	for round := range maxRounds {
+		// Reserve the last round for an answer, even if the model would keep searching.
+		final := round == maxRounds-1 || toolCalls >= maxTools
+		options := completionOptions{final: final}
+		reply, err := s.completeChat(ctx, session, conversation, defs, options, checkConsent, &retryAvailable)
 		if err != nil {
 			return Answer{}, err
 		}
-		if len(reply.ToolCalls) == 0 {
-			if strings.TrimSpace(reply.Content) == "" {
-				return Answer{}, ErrUpstream
+		if len(reply.ToolCalls) == 0 || final {
+			text := reply.Content
+			if len(reply.ToolCalls) != 0 || strings.TrimSpace(text) == "" {
+				if !final || toolCalls == 0 {
+					return Answer{}, &upstreamError{stage: "empty chat answer"}
+				}
+				// Keep collected sources if upstream did not produce the final answer.
+				text = "这次查询范围较大，已核对部分资料。请指定想进一步查看的赛事或届别。"
 			}
 			if err := checkConsent(ctx); err != nil {
 				return Answer{}, err
 			}
-			return Answer{Text: reply.Content, Sources: sources}, nil
+			return Answer{Text: text, Sources: sources}, nil
 		}
-		if round == maxRequests-1 || len(reply.ToolCalls) > 4 {
-			return Answer{}, ErrUpstream
-		}
+
 		conversation = append(conversation, reply)
 		for _, call := range reply.ToolCalls {
 			if call.ID == "" || call.Type != "function" {
-				return Answer{}, ErrUpstream
+				return Answer{}, &upstreamError{stage: "invalid tool call"}
 			}
 			result := ToolResult{Status: "tool_unavailable"}
-			if tool, ok := byName[call.Function.Name]; ok {
+			tool, known := byName[call.Function.Name]
+			switch {
+			case toolCalls >= maxTools:
+				result.Status = "tool_limit_reached"
+			case known:
 				if err := checkConsent(ctx); err != nil {
 					return Answer{}, err
 				}
+				toolCalls++
 				result, err = tool.Run(ctx, call.Function.Arguments)
 				if err != nil {
 					result = ToolResult{Status: "data_unavailable"}
@@ -172,7 +198,8 @@ func (s *Service) Run(ctx context.Context, session, system, prompt string, histo
 			}
 			payload, err := json.Marshal(result)
 			if err != nil || len(payload) > 32<<10 {
-				return Answer{}, ErrUpstream
+				conversation = append(conversation, message{Role: "tool", CallID: call.ID, Content: `{"status":"data_unavailable"}`})
+				continue
 			}
 			conversation = append(conversation, message{Role: "tool", CallID: call.ID, Content: string(payload)})
 			for _, source := range result.Sources {
@@ -183,28 +210,63 @@ func (s *Service) Run(ctx context.Context, session, system, prompt string, histo
 			}
 		}
 	}
-	return Answer{}, ErrUpstream
+	return Answer{}, &upstreamError{stage: "chat round limit"}
 }
 
-func (s *Service) complete(ctx context.Context, session string, messages []message, tools []toolDefinition, jsonMode bool) (message, error) {
+type completionOptions struct {
+	jsonMode bool
+	final    bool
+}
+
+func (s *Service) completeChat(ctx context.Context, session string, messages []message, tools []toolDefinition,
+	options completionOptions, checkConsent func(context.Context) error, retryAvailable *bool,
+) (message, error) {
+	if err := checkConsent(ctx); err != nil {
+		return message{}, err
+	}
+	reply, err := s.complete(ctx, session, messages, tools, options)
+	var upstream *upstreamError
+	if !*retryAvailable || !errors.As(err, &upstream) || !upstream.temporary {
+		return reply, err
+	}
+	*retryAvailable = false
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return message{}, ctx.Err()
+	case <-timer.C:
+	}
+	if err := checkConsent(ctx); err != nil {
+		return message{}, err
+	}
+	return s.complete(ctx, session, messages, tools, options)
+}
+
+func (s *Service) complete(ctx context.Context, session string, messages []message, tools []toolDefinition, options completionOptions) (message, error) {
 	var format json.RawMessage
-	if jsonMode {
+	if options.jsonMode {
 		format = json.RawMessage(`{"type":"json_object"}`)
+	}
+	var toolChoice string
+	if options.final && len(tools) != 0 {
+		toolChoice = "none"
 	}
 	body, err := json.Marshal(struct {
 		Model          string           `json:"model"`
 		Messages       []message        `json:"messages"`
 		Tools          []toolDefinition `json:"tools,omitempty"`
+		ToolChoice     string           `json:"tool_choice,omitempty"`
 		MaxTokens      int              `json:"max_tokens"`
 		Thinking       json.RawMessage  `json:"thinking"`
 		ResponseFormat json.RawMessage  `json:"response_format,omitempty"`
-	}{Model, messages, tools, 1500, json.RawMessage(`{"type":"disabled"}`), format})
+	}{Model, messages, tools, toolChoice, 1500, json.RawMessage(`{"type":"disabled"}`), format})
 	if err != nil {
-		return message{}, ErrUpstream
+		return message{}, &upstreamError{stage: "encode request"}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return message{}, ErrUpstream
+		return message{}, &upstreamError{stage: "build request"}
 	}
 	req.Header.Set("Authorization", "Bearer "+s.key)
 	req.Header.Set("Content-Type", "application/json")
@@ -215,7 +277,7 @@ func (s *Service) complete(ctx context.Context, session string, messages []messa
 		if ctx.Err() != nil {
 			return message{}, ctx.Err()
 		}
-		return message{}, ErrUpstream
+		return message{}, &upstreamError{stage: "transport", temporary: true}
 	}
 	defer res.Body.Close()
 	switch res.StatusCode {
@@ -224,16 +286,21 @@ func (s *Service) complete(ctx context.Context, session string, messages []messa
 	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusPaymentRequired:
 		return message{}, ErrRejected
 	case http.StatusOK:
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return message{}, &upstreamError{stage: "gateway response", status: res.StatusCode, temporary: true}
 	default:
-		return message{}, ErrUpstream
+		return message{}, &upstreamError{stage: "unexpected status", status: res.StatusCode}
 	}
 	const maxBody = 128 << 10
 	payload, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
 	if ctx.Err() != nil {
 		return message{}, ctx.Err()
 	}
-	if err != nil || len(payload) > maxBody {
-		return message{}, ErrUpstream
+	if err != nil {
+		return message{}, &upstreamError{stage: "read response", temporary: true}
+	}
+	if len(payload) > maxBody {
+		return message{}, &upstreamError{stage: "response too large"}
 	}
 	var response struct {
 		Choices []struct {
@@ -241,7 +308,7 @@ func (s *Service) complete(ctx context.Context, session string, messages []messa
 		} `json:"choices"`
 	}
 	if json.Unmarshal(payload, &response) != nil || len(response.Choices) != 1 || response.Choices[0].Message.Role != "assistant" {
-		return message{}, ErrUpstream
+		return message{}, &upstreamError{stage: "invalid response shape"}
 	}
 	return response.Choices[0].Message, nil
 }

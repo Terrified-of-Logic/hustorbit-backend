@@ -103,6 +103,10 @@ func updateProfilePreferences(ctx context.Context, tx *sql.Tx, userID int64, pro
 	}
 	now := time.Now()
 	profile.FieldMeta[field] = ProfileFieldMeta{Source: source, ConfirmedAt: now, Version: profile.Version + 1}
+	return saveProfilePreferences(ctx, tx, userID, profile, now)
+}
+
+func saveProfilePreferences(ctx context.Context, tx *sql.Tx, userID int64, profile Profile, now time.Time) (Profile, error) {
 	preferences, err := json.Marshal(profile.ProfilePreferences)
 	if err != nil {
 		return Profile{}, err

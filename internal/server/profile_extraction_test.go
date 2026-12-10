@@ -19,7 +19,7 @@ import (
 
 const (
 	candidatesPath    = "/api/v1/profile/candidates"
-	enableExtraction  = `{"shareProfile":false,"shareCourses":false,"shareGrades":false,"shareSchedule":false,"extractProfile":true}`
+	enableExtraction  = `{"shareProfile":false,"shareCourses":false,"shareGrades":false,"shareSchedule":false,"extractProfile":true,"autoApplyProfile":false}`
 	disableExtraction = `{"shareProfile":false,"shareCourses":false,"shareGrades":false,"shareSchedule":false,"extractProfile":false}`
 	extractionMessage = `{"message":"我以后每周能投入 5 小时，想学数据分析，我喜欢组队。","sessionId":"round-one","messageId":"message-one"}`
 	extractionOutput  = `{"candidates":[
@@ -113,6 +113,7 @@ func TestAsyncProfileExtractionAndConfirmation(t *testing.T) {
 	assertErrorCode(t, call(t, srv.Handler, "GET", candidatesPath, "", "", 401), "AUTH_REQUIRED")
 	const profile = `{"college":"物理学院","major":"物理学","enrollmentYear":2025,"grade":"大二","targetCohort":2029,"interests":["原有兴趣"],"weeklyHours":2}`
 	call(t, srv.Handler, "PUT", "/api/v1/profile", profile, alice, 200)
+	call(t, srv.Handler, "PUT", aiConsentPath, disableExtraction, alice, 200)
 	call(t, srv.Handler, "POST", aiChatPath, extractionMessage, alice, 200)
 	if processed, err := srv.api.processExtraction(t.Context()); err != nil || processed {
 		t.Fatalf("message was queued without permission: processed=%v, err=%v", processed, err)
@@ -344,5 +345,89 @@ func TestRevokingExtractionDuringModelCall(t *testing.T) {
 	}
 	if processed, err := srv.api.processExtraction(t.Context()); err != nil || processed {
 		t.Fatalf("a revoked job was left in the queue: processed=%v, err=%v", processed, err)
+	}
+}
+
+func TestDefaultProfileExtractionAppliesUnambiguousPreferences(t *testing.T) {
+	provider := mockExtractionProvider(t, func(*http.Request) string { return extractionOutput })
+	_, srv := openExtractionServer(t, filepath.Join(t.TempDir(), "automatic-profile.db"), provider.URL)
+	handler := srv.Handler
+	token := plannerToken(t, handler, "默认画像")
+	defaults := bodyAs[store.AIConsent](t, call(t, handler, "GET", aiConsentPath, "", token, 200))
+	if defaults != (store.AIConsent{ShareProfile: true, ExtractProfile: true, AutoApplyProfile: true}) {
+		t.Fatalf("incorrect profile defaults: %+v", defaults)
+	}
+	const profile = `{"college":"物理学院","major":"物理学","enrollmentYear":2025,"grade":"大二","targetCohort":2029,"interests":["原有兴趣"],"weeklyHours":2}`
+	before := bodyAs[profileResponse](t, call(t, handler, "PUT", "/api/v1/profile", profile, token, 200))
+	call(t, handler, "POST", aiChatPath, extractionMessage, token, 200)
+	if items := listCandidates(t, handler, token); len(items) != 0 {
+		t.Fatalf("chat waited for the extractor: %+v", items)
+	}
+	if processed, err := srv.api.processExtraction(t.Context()); err != nil || !processed {
+		t.Fatalf("default message was not processed: %v, %v", processed, err)
+	}
+	state := bodyAs[struct {
+		Profile *profileResponse         `json:"profile"`
+		Items   []store.ProfileCandidate `json:"items"`
+	}](t, call(t, handler, "GET", candidatesPath+"?afterVersion=1", "", token, 200))
+	if state.Profile == nil || state.Profile.Version != before.Version+1 ||
+		state.Profile.TeamPreference != "愿意组队" || !state.Profile.Meta["teamPreference"].Automatic ||
+		state.Profile.Meta["teamPreference"].ConfirmedAt != nil || state.Profile.Meta["teamPreference"].UpdatedAt == nil ||
+		state.Profile.WeeklyHours == nil || *state.Profile.WeeklyHours != 2 || len(state.Profile.Interests) != 1 ||
+		state.Profile.Target != nil || state.Profile.RecommendationIntent != nil || len(state.Items) != 2 {
+		t.Fatalf("automatic change or guarded preferences differed: %+v, candidates=%+v", state.Profile, state.Items)
+	}
+	const staleForm = `{"profileVersion":1,"college":"物理学院","major":"物理学","enrollmentYear":2025,"grade":"大二","targetCohort":2029}`
+	assertErrorCode(t, call(t, handler, "PUT", "/api/v1/profile", staleForm, token, 409), "PROFILE_CHANGED")
+	same := bodyAs[struct{ Profile *profileResponse }](t,
+		call(t, handler, "GET", candidatesPath+"?afterVersion=2", "", token, 200))
+	if same.Profile != nil {
+		t.Fatal("unmodified profile was returned on every poll")
+	}
+	reverted := bodyAs[struct{ Profile profileResponse }](t,
+		call(t, handler, "POST", "/api/v1/profile/fields/teamPreference/revert", "", token, 200))
+	if reverted.Profile.TeamPreference != "" {
+		t.Fatalf("automatic preference could not be undone: %+v", reverted.Profile)
+	}
+	call(t, handler, "POST", aiChatPath, strings.Replace(extractionMessage, "message-one", "message-two", 1), token, 200)
+	if processed, err := srv.api.processExtraction(t.Context()); err != nil || !processed {
+		t.Fatalf("second message was not processed: %v, %v", processed, err)
+	}
+	afterUndo := bodyAs[struct{ Profile profileResponse }](t, call(t, handler, "GET", "/api/v1/me", "", token, 200))
+	if afterUndo.Profile.TeamPreference != "" {
+		t.Fatalf("background extraction replaced a value the user restored: %+v", afterUndo.Profile)
+	}
+}
+
+func TestAutomaticProfileUpdateHonorsBothQueuedAndCurrentSettings(t *testing.T) {
+	provider := mockExtractionProvider(t, func(*http.Request) string { return extractionOutput })
+	_, srv := openExtractionServer(t, filepath.Join(t.TempDir(), "automatic-setting.db"), provider.URL)
+	const profile = `{"college":"物理学院","major":"物理学","enrollmentYear":2025,"grade":"大二","targetCohort":2029}`
+	for _, setting := range []struct {
+		name, before, after string
+	}{
+		{"关闭后", `true`, `false`},
+		{"开启前", `false`, `true`},
+	} {
+		t.Run(setting.name, func(t *testing.T) {
+			h := srv.Handler
+			token := plannerToken(t, h, setting.name)
+			call(t, h, "PUT", "/api/v1/profile", profile, token, 200)
+			set := func(value string) {
+				t.Helper()
+				payload := `{"shareProfile":true,"shareCourses":false,"shareGrades":false,"shareSchedule":false,"autoApplyProfile":` + value + `}`
+				call(t, h, "PUT", aiConsentPath, payload, token, 200)
+			}
+			set(setting.before)
+			call(t, h, "POST", aiChatPath, extractionMessage, token, 200)
+			set(setting.after)
+			if processed, err := srv.api.processExtraction(t.Context()); err != nil || !processed {
+				t.Fatalf("queued suggestion was lost: %v, %v", processed, err)
+			}
+			me := bodyAs[struct{ Profile profileResponse }](t, call(t, h, "GET", "/api/v1/me", "", token, 200))
+			if me.Profile.WeeklyHours != nil || len(listCandidates(t, h, token)) != 3 {
+				t.Fatalf("queued job unexpectedly auto-applied: %+v", me.Profile)
+			}
+		})
 	}
 }

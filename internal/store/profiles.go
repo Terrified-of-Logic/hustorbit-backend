@@ -19,12 +19,15 @@ type ProfilePreferences struct {
 	WantsPostgraduateRecommendation *bool    `json:"wants_postgraduate_recommendation,omitempty"`
 }
 
+var ErrProfileChanged = errors.New("profile version has changed")
+
 type ProfileInput struct {
 	Department               string `json:"department"`
 	Major                    string `json:"major"`
 	EntryYear                int    `json:"entry_year"`
 	GradeOverride            *int   `json:"grade_override,omitempty"`
 	TargetRecommendationYear *int   `json:"target_recommendation_year,omitempty"`
+	ExpectedVersion          *int64 `json:"-"`
 	ProfilePreferences
 }
 
@@ -39,6 +42,7 @@ type ProfileFieldMeta struct {
 	Source      string    `json:"source"`
 	ConfirmedAt time.Time `json:"confirmedAt"`
 	Version     int64     `json:"version"`
+	Automatic   bool      `json:"automatic,omitempty"`
 }
 
 const profileColumns = `department, major, entry_year, grade_override, target_recommendation_year,
@@ -47,6 +51,12 @@ const profileColumns = `department, major, entry_year, grade_override, target_re
 func (s *Store) Profile(ctx context.Context, userID int64) (Profile, error) {
 	return scanProfile(s.db.QueryRowContext(ctx,
 		"SELECT "+profileColumns+" FROM student_profiles WHERE user_id = ?", userID))
+}
+
+// ProfileAfter supplies a profile only when a background update made it newer.
+func (s *Store) ProfileAfter(ctx context.Context, userID, version int64) (Profile, error) {
+	return scanProfile(s.db.QueryRowContext(ctx,
+		"SELECT "+profileColumns+" FROM student_profiles WHERE user_id = ? AND version > ?", userID, version))
 }
 
 func (s *Store) SaveProfile(ctx context.Context, userID int64, input ProfileInput) (Profile, error) {
@@ -58,6 +68,9 @@ func (s *Store) SaveProfile(ctx context.Context, userID int64, input ProfileInpu
 	previous, err := profileInTx(ctx, tx, userID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Profile{}, err
+	}
+	if input.ExpectedVersion != nil && previous.Version != *input.ExpectedVersion {
+		return Profile{}, ErrProfileChanged
 	}
 	if previous.FieldMeta == nil {
 		previous.FieldMeta = make(map[string]ProfileFieldMeta)

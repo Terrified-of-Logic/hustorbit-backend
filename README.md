@@ -43,7 +43,7 @@ pnpm dev --host 127.0.0.1 --strictPort
 | `POST /api/v1/auth/register` | 接收 `{"nickname":"demo","password":"..."}`，返回 `201` 和 `{token, account}` |
 | `POST /api/v1/auth/login` | 接收相同字段，返回 `200` 和 `{token, account}` |
 | `GET /api/v1/me` | 返回账号、角色、画像、冰岩绑定状态、AI 同意和个性化设置。未建立画像时 `profile` 为 `null` |
-| `PUT /api/v1/profile` | 创建或完整替换当前账号画像，返回画像和字段确认信息 `meta` |
+| `PUT /api/v1/profile` | 创建或完整替换当前账号画像，返回 `version` 和字段信息 `meta`。提交可选的 `profileVersion` 可检测并发更新 |
 | `POST /api/v1/profile/fields/:field/revert` | 恢复某项偏好此前的值，并返回更新后的画像 |
 | `PUT /api/v1/profile/personalization` | 更新个性化推荐与 AI 上下文开关 |
 | `GET /api/v1/content/competitions` | 查看公开竞赛 |
@@ -185,8 +185,8 @@ install -m 600 config/ai.example.json config/ai.local.json
 
 | 路径 | 行为 |
 | --- | --- |
-| `GET /api/v1/ai/consent` | 读取 `shareProfile`、`shareCourses`、`shareGrades`、`shareSchedule` 和 `extractProfile`，初始均为 `false`。`GET /api/v1/me` 同步返回这些值。 |
-| `PUT /api/v1/ai/consent` | 提交四项上下文授权。可同时提交 `extractProfile` 授权后台画像提取，以及 `personalization` 控制 Agent 个性化工具。省略的可选开关沿用已有值。 |
+| `GET /api/v1/ai/consent` | 读取画像、课程、成绩与课表摘要权限，以及画像提取和自动应用开关。画像相关三项默认开启，其余摘要默认关闭。`GET /api/v1/me` 同步返回这些值。 |
+| `PUT /api/v1/ai/consent` | 提交四项上下文授权。可同时提交 `extractProfile`、`autoApplyProfile` 和 `personalization`。省略的可选开关沿用已有值。 |
 | `POST /api/v1/ai/chat` | 提交 `{"message":"物理学院 2027 届的推免学业口径是什么？"}`，可选 `sessionId`、`messageId`、`academic` 和 `history`。返回回答、来源、`historyProof` 及本次生成的场景或备赛草稿。重试同一消息时复用 `messageId` 可避免重复入队。 |
 | `DELETE /api/v1/ai/chat/:sessionId` | 清理当前账号此会话的提取任务和候选，返回 `204`。 |
 
@@ -198,13 +198,15 @@ install -m 600 config/ai.example.json config/ai.local.json
 
 ### 异步画像候选
 
-用户开启独立的 `extractProfile` 后，发送的用户消息进入 SQLite 队列。服务启动时运行一个 worker，用同一 DeepSeek V4.1 Flash 模型提取兴趣、每周投入、组队偏好、想提升的课程、加权目标和推免意向。任务支持过期租约恢复与有限重试，结束后清理待提取正文。关闭 `extractProfile` 会清理该账号的任务和候选。已确认的画像由用户在画像设置中维护。
+对话成功后，开启画像提取的用户消息进入 SQLite 队列。后台用同一模型提取兴趣、每周投入、组队偏好、想提升的课程、加权目标和推免意向。启用自动应用时，明确的长期偏好可填入空白字段或更新此前自动填写的值。手填或确认过的字段、本周临时投入以及指代不清的陈述进入待核对列表。自动填写的字段在 `meta` 标记 `automatic: true`，可通过原有接口恢复成上一版本。
 
-候选是修正而不只是追加：
+任务支持过期租约恢复和有限重试，结束后清理待提取正文。关闭画像提取会清理该账号的任务和候选。迁移时保留已保存的授权，曾使用候选确认的账号可自行开启自动应用。
+
+画像提取支持追加、移除和替换。
 
 | 路径 | 行为 |
 | --- | --- |
-| `GET /api/v1/profile/candidates` | 返回 `{"items":[...],"clarifications":[...],"weeklyHours":n}`。候选包含 `id`、`field`、`op`（`add`、`remove`、`set`）、`scope`（`profile`、`week`）、`value`（接受后的值）、`delta`（消息点名的内容）、`previous`（接受前的值）、`source`、`createdAt`、`sourceMessageId` 和 `baseProfileVersion`。`add` 和 `remove` 只用于兴趣和想提升的课程；单值字段只有 `set`。`clarifications` 是提取器指代不清时留下的问题和可能涉及的字段，不生成候选。`weeklyHours` 是本周生效的每周投入。 |
+| `GET /api/v1/profile/candidates` | 返回 `{"items":[...],"clarifications":[...],"weeklyHours":n}`。传入 `afterVersion` 后，画像版本较新时同时返回 `profile`。候选包含 `id`、`field`、`op`（`add`、`remove`、`set`）、`scope`（`profile`、`week`）、`value`（接受后的值）、`delta`（消息点名的内容）、`previous`（接受前的值）、`source`、`createdAt`、`sourceMessageId` 和 `baseProfileVersion`。`add` 和 `remove` 只用于兴趣和想提升的课程；单值字段只有 `set`。`clarifications` 是提取器指代不清时留下的问题和可能涉及的字段，不生成候选。`weeklyHours` 是本周生效的每周投入。 |
 | `POST /api/v1/profile/candidates/:id/accept` | 确认单项候选并返回正式画像。`scope: profile` 的候选要过字段版本校验：字段在入队后已改动时返回 `409 PROFILE_CANDIDATE_CONFLICT`，尚未填写基础画像时返回 `409 PROFILE_REQUIRED`，确认后的字段在 `meta` 中标为 `source: ai`。`scope: week` 的候选只写 `profile_week_hours` 里本周的投入，不改长期画像，也不需要基础画像。 |
 | `DELETE /api/v1/profile/candidates/:id` | 拒绝待确认候选，返回 `204`。 |
 | `DELETE /api/v1/profile/clarifications/:id` | 关掉一条澄清问题，返回 `204`。 |

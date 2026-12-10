@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -113,7 +114,23 @@ func (a *api) listProfileCandidates(c *gin.Context) {
 		a.fail(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items, "clarifications": clarifications, "weeklyHours": hours})
+	result := gin.H{"items": items, "clarifications": clarifications, "weeklyHours": hours}
+	if raw := c.Query("afterVersion"); raw != "" {
+		version, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || version < 0 {
+			validationError(c, "afterVersion", "画像版本须为非负整数")
+			return
+		}
+		profile, err := a.store.ProfileAfter(ctx, userID, version)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			a.fail(c, err)
+			return
+		}
+		if err == nil {
+			result["profile"] = profileOf(profile)
+		}
+	}
+	c.JSON(http.StatusOK, result)
 }
 
 func (a *api) dismissProfileClarification(c *gin.Context) {

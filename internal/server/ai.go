@@ -44,12 +44,13 @@ func (a *api) getAIConsent(c *gin.Context) {
 
 func (a *api) saveAIConsent(c *gin.Context) {
 	var input struct {
-		ShareProfile    *bool `json:"shareProfile"`
-		ShareCourses    *bool `json:"shareCourses"`
-		ShareGrades     *bool `json:"shareGrades"`
-		ShareSchedule   *bool `json:"shareSchedule"`
-		Personalization *bool `json:"personalization"`
-		ExtractProfile  *bool `json:"extractProfile"`
+		ShareProfile     *bool `json:"shareProfile"`
+		ShareCourses     *bool `json:"shareCourses"`
+		ShareGrades      *bool `json:"shareGrades"`
+		ShareSchedule    *bool `json:"shareSchedule"`
+		Personalization  *bool `json:"personalization"`
+		ExtractProfile   *bool `json:"extractProfile"`
+		AutoApplyProfile *bool `json:"autoApplyProfile"`
 	}
 	if !readJSON(c, &input) {
 		return
@@ -69,7 +70,7 @@ func (a *api) saveAIConsent(c *gin.Context) {
 	settings, err := a.store.SaveAISettings(c.Request.Context(), currentUser(c).ID, store.AIConsent{
 		ShareProfile: *input.ShareProfile, ShareCourses: *input.ShareCourses,
 		ShareGrades: *input.ShareGrades, ShareSchedule: *input.ShareSchedule,
-	}, input.Personalization, input.ExtractProfile)
+	}, input.Personalization, input.ExtractProfile, input.AutoApplyProfile)
 	if err != nil {
 		a.fail(c, err)
 		return
@@ -123,13 +124,6 @@ func (a *api) chat(c *gin.Context) {
 		a.fail(c, err)
 		return
 	}
-	if settings.Consent.ExtractProfile {
-		err := a.store.QueueProfileExtraction(ctx, userID, settings.Version, input.SessionID, input.MessageID, input.Message)
-		if err != nil {
-			a.fail(c, err)
-			return
-		}
-	}
 	checkConsent := func(ctx context.Context) error {
 		latest, err := a.store.AISettings(ctx, userID)
 		if err == nil && latest.Version != settings.Version {
@@ -158,6 +152,11 @@ func (a *api) chat(c *gin.Context) {
 	answer, err := a.agent.Run(ctx, sessionID, aiSystemPrompt, input.Message, history, tools, checkConsent)
 	switch {
 	case err == nil:
+		if settings.Consent.ExtractProfile {
+			if err := a.store.QueueProfileExtraction(ctx, userID, settings.Version, input.SessionID, input.MessageID, input.Message); err != nil && ctx.Err() == nil {
+				a.logger.Warn("profile extraction could not be queued")
+			}
+		}
 		c.JSON(http.StatusOK, struct {
 			agent.Answer
 			aiDrafts
@@ -176,6 +175,7 @@ func (a *api) chat(c *gin.Context) {
 	case errors.Is(err, agent.ErrRejected):
 		respondError(c, http.StatusBadGateway, "AI_PROVIDER_REJECTED", "模型服务拒绝了请求")
 	case errors.Is(err, agent.ErrUpstream):
+		a.logger.Warn("chat completion failed", "reason", err.Error())
 		respondError(c, http.StatusBadGateway, "AI_UPSTREAM_ERROR", "模型服务暂不可用")
 	case errors.Is(err, context.Canceled), ctx.Err() != nil:
 		return

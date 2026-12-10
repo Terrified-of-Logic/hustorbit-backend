@@ -58,8 +58,8 @@ func isWeekStart(value string) bool {
 
 func (s *Store) QueueProfileExtraction(ctx context.Context, userID int64, consentVersion int64, sessionID, messageID, message string) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO profile_extraction_jobs
-		(id, user_id, session_id, message_id, message, base_profile_version, status, available_at)
-		SELECT ?, a.user_id, ?, ?, ?, COALESCE(p.version, 0), 'pending', ? FROM ai_consent a
+		(id, user_id, session_id, message_id, message, base_profile_version, status, available_at, auto_apply_profile)
+		SELECT ?, a.user_id, ?, ?, ?, COALESCE(p.version, 0), 'pending', ?, a.auto_apply_profile FROM ai_consent a
 		LEFT JOIN student_profiles p USING (user_id)
 		WHERE a.user_id = ? AND a.extract_profile = 1 AND a.version = ?
 		ON CONFLICT (user_id, message_id) DO NOTHING`,
@@ -96,9 +96,8 @@ func (s *Store) ProfileExtractionActive(ctx context.Context, job ProfileExtracti
 	return active, err
 }
 
-// FinishProfileExtraction stores the reviewable candidates and clarifications
-// of one finished job. A candidate is only stored when it actually changes the
-// current profile, and it keeps the value before the change for review.
+// FinishProfileExtraction applies unambiguous inferred preferences and keeps
+// changes to explicitly set fields, temporary hours, and questions for review.
 func (s *Store) FinishProfileExtraction(ctx context.Context, job ProfileExtractionJob, items []ExtractedPreference,
 	clarifications []ExtractedClarification) error {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -106,7 +105,8 @@ func (s *Store) FinishProfileExtraction(ctx context.Context, job ProfileExtracti
 		return err
 	}
 	defer tx.Rollback()
-	now := time.Now().UnixMilli()
+	finishedAt := time.Now()
+	now := finishedAt.UnixMilli()
 	result, err := tx.ExecContext(ctx, `UPDATE profile_extraction_jobs SET status = 'done', message = NULL, lease_until = 0
 		WHERE id = ? AND user_id = ? AND status = 'running' AND attempts = ? AND lease_until > ?
 		AND EXISTS (SELECT 1 FROM ai_consent WHERE user_id = ? AND extract_profile = 1)`,
@@ -121,6 +121,13 @@ func (s *Store) FinishProfileExtraction(ctx context.Context, job ProfileExtracti
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	var automatic bool
+	if err := tx.QueryRowContext(ctx, `SELECT j.auto_apply_profile AND a.auto_apply_profile
+		FROM profile_extraction_jobs j JOIN ai_consent a USING (user_id) WHERE j.id = ?`, job.ID).Scan(&automatic); err != nil {
+		return err
+	}
+	reviewFields := fieldsRequiringReview(items, clarifications)
+	changed := false
 	for _, item := range items {
 		if item.Scope == ScopeWeek {
 			// A one-week override is independent of the long-term field, so a
@@ -139,11 +146,26 @@ func (s *Store) FinishProfileExtraction(ctx context.Context, job ProfileExtracti
 		if !ok || reflect.DeepEqual(updated.fieldValue(item.Field), previous) {
 			continue
 		}
+		if automatic && profile.TargetRecommendationYear != nil && !reviewFields[item.Field] &&
+			canUpdateAutomatically(profile.FieldMeta[item.Field], previous) {
+			if profile.FieldMeta == nil {
+				profile.FieldMeta = make(map[string]ProfileFieldMeta)
+			}
+			profile.ProfilePreferences = updated
+			profile.FieldMeta[item.Field] = ProfileFieldMeta{Source: "ai", Automatic: true, ConfirmedAt: finishedAt, Version: profile.Version + 1}
+			changed = true
+			continue
+		}
 		value, err := json.Marshal(updated.fieldValue(item.Field))
 		if err != nil {
 			return err
 		}
 		if err := saveCandidate(ctx, tx, job, item, value, previous, nil, now); err != nil {
+			return err
+		}
+	}
+	if changed {
+		if _, err := saveProfilePreferences(ctx, tx, job.UserID, profile, finishedAt); err != nil {
 			return err
 		}
 	}
@@ -159,6 +181,47 @@ func (s *Store) FinishProfileExtraction(ctx context.Context, job ProfileExtracti
 		}
 	}
 	return tx.Commit()
+}
+
+func fieldsRequiringReview(items []ExtractedPreference, clarifications []ExtractedClarification) map[string]bool {
+	review := make(map[string]bool)
+	seen := make(map[string]bool)
+	for _, item := range items {
+		if item.Scope == ScopeWeek {
+			continue
+		}
+		if seen[item.Field] {
+			review[item.Field] = true
+		}
+		seen[item.Field] = true
+	}
+	for _, clarification := range clarifications {
+		for _, field := range clarification.Fields {
+			review[field] = true
+		}
+	}
+	return review
+}
+
+func canUpdateAutomatically(meta ProfileFieldMeta, previous any) bool {
+	if meta.Source != "" {
+		return meta.Automatic
+	}
+	// Older profiles can have saved preferences without field metadata.
+	switch value := previous.(type) {
+	case nil:
+		return true
+	case []string:
+		return len(value) == 0
+	case *float64:
+		return value == nil
+	case *bool:
+		return value == nil
+	case string:
+		return value == ""
+	default:
+		return false
+	}
 }
 
 // saveWeekCandidate stores a one-week hours override. It compares against the
