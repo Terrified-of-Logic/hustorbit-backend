@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -24,6 +25,10 @@ var errAIConsentChanged = errors.New("AI consent changed")
 
 const aiHistoryLimit = 2
 const aiHistoryReplyLimit = 1000
+const aiStoredHistoryLimit = 10
+const aiSessionLimit = 50
+const aiSessionMessageLimit = 200
+const aiSessionTitleLimit = 40
 
 type aiHistoryTurn struct {
 	Message string `json:"message"`
@@ -118,7 +123,8 @@ func (a *api) chat(c *gin.Context) {
 	}
 
 	ctx := c.Request.Context()
-	userID := currentUser(c).ID
+	user := currentUser(c)
+	userID := user.ID
 	settings, err := a.store.AISettings(ctx, userID)
 	if err != nil {
 		a.fail(c, err)
@@ -136,22 +142,22 @@ func (a *api) chat(c *gin.Context) {
 	session := hmac.New(sha256.New, a.signingKey)
 	fmt.Fprintf(session, "ai-session:%d:%d:%s", userID, settings.Version, input.SessionID)
 	var drafts aiDrafts
-	tools := append(a.aiTools(userID, settings), a.aiPlanningTools(userID, settings, input.Academic, &drafts)...)
+	tools := append(a.aiTools(user, settings), a.aiPlanningTools(userID, settings, input.Academic, &drafts)...)
 	sessionID := hex.EncodeToString(session.Sum(nil))
-	history := make([]agent.Exchange, 0, len(input.History))
-	for _, turn := range input.History {
-		question, reply := strings.TrimSpace(turn.Message), aiHistoryReply(turn.Reply)
-		proof, err := hex.DecodeString(turn.Proof)
-		if err != nil || !hmac.Equal(proof, a.signAIHistory(sessionID, question, reply)) {
-			// Prior replies may contain data whose authorization was withdrawn.
-			history = nil
-			continue
-		}
-		history = append(history, agent.Exchange{Question: question, Reply: reply})
+	history, err := a.chatHistory(ctx, userID, input.SessionID, settings.Version, sessionID, input.History)
+	if err != nil {
+		a.fail(c, err)
+		return
 	}
 	answer, err := a.agent.Run(ctx, sessionID, aiSystemPrompt, input.Message, history, tools, checkConsent)
 	switch {
 	case err == nil:
+		if payload, err := json.Marshal(answer.Sources); err == nil {
+			if err := a.store.AppendAIChatTurn(ctx, userID, input.SessionID, input.MessageID, input.Message,
+				answer.Text, payload, settings.Version, time.Now()); err != nil && ctx.Err() == nil {
+				a.logger.Warn("chat turn could not be stored")
+			}
+		}
 		if settings.Consent.ExtractProfile {
 			if err := a.store.QueueProfileExtraction(ctx, userID, settings.Version, input.SessionID, input.MessageID, input.Message); err != nil && ctx.Err() == nil {
 				a.logger.Warn("profile extraction could not be queued")
@@ -187,6 +193,99 @@ func (a *api) chat(c *gin.Context) {
 func aiHistoryReply(value string) string {
 	runes := []rune(value)
 	return string(runes[:min(len(runes), aiHistoryReplyLimit)])
+}
+
+// chatHistory replays turns saved on the server for the current consent
+// version. Signed browser history is only a fallback for sessions recorded
+// before persistence was enabled.
+func (a *api) chatHistory(ctx context.Context, userID int64, sessionID string, consentVersion int64,
+	proofSession string, client []aiHistoryTurn,
+) ([]agent.Exchange, error) {
+	stored, err := a.store.AIChatTurns(ctx, userID, sessionID, consentVersion, aiStoredHistoryLimit)
+	if err != nil {
+		return nil, err
+	}
+	if len(stored) != 0 {
+		history := make([]agent.Exchange, 0, len(stored))
+		for _, turn := range stored {
+			history = append(history, agent.Exchange{
+				Question: strings.TrimSpace(turn.Question),
+				Reply:    aiHistoryReply(turn.Reply),
+			})
+		}
+		return history, nil
+	}
+	history := make([]agent.Exchange, 0, len(client))
+	for _, turn := range client {
+		question, reply := strings.TrimSpace(turn.Message), aiHistoryReply(turn.Reply)
+		proof, err := hex.DecodeString(turn.Proof)
+		if err != nil || !hmac.Equal(proof, a.signAIHistory(proofSession, question, reply)) {
+			// Prior replies may contain data whose authorization was withdrawn.
+			history = nil
+			continue
+		}
+		history = append(history, agent.Exchange{Question: question, Reply: reply})
+	}
+	return history, nil
+}
+
+type aiChatMessage struct {
+	MessageID string         `json:"messageId"`
+	Message   string         `json:"message"`
+	Reply     string         `json:"reply"`
+	Sources   []agent.Source `json:"sources"`
+	CreatedAt time.Time      `json:"createdAt"`
+}
+
+func (a *api) listAIChatSessions(c *gin.Context) {
+	sessions, err := a.store.AIChatSessions(c.Request.Context(), currentUser(c).ID, aiSessionLimit)
+	if err != nil {
+		a.fail(c, err)
+		return
+	}
+	for i := range sessions {
+		sessions[i].Title = aiSessionTitle(sessions[i].Title)
+		sessions[i].CreatedAt = sessions[i].CreatedAt.In(beijing)
+		sessions[i].UpdatedAt = sessions[i].UpdatedAt.In(beijing)
+	}
+	c.JSON(http.StatusOK, gin.H{"items": sessions})
+}
+
+func aiSessionTitle(value string) string {
+	runes := []rune(strings.TrimSpace(value))
+	if len(runes) > aiSessionTitleLimit {
+		runes = runes[:aiSessionTitleLimit]
+	}
+	return string(runes)
+}
+
+func (a *api) getAIChatSession(c *gin.Context) {
+	id := c.Param("sessionId")
+	if !aiSessionID.MatchString(id) {
+		validationError(c, "sessionId", "会话标识不合法")
+		return
+	}
+	turns, err := a.store.AIChatMessages(c.Request.Context(), currentUser(c).ID, id, aiSessionMessageLimit)
+	if err != nil {
+		a.fail(c, err)
+		return
+	}
+	items := make([]aiChatMessage, 0, len(turns))
+	for _, turn := range turns {
+		sources := []agent.Source{}
+		if err := json.Unmarshal(turn.Sources, &sources); err != nil {
+			a.fail(c, err)
+			return
+		}
+		items = append(items, aiChatMessage{
+			MessageID: turn.MessageID,
+			Message:   turn.Question,
+			Reply:     turn.Reply,
+			Sources:   sources,
+			CreatedAt: turn.CreatedAt.In(beijing),
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"sessionId": id, "items": items})
 }
 
 func (a *api) signAIHistory(session, question, reply string) []byte {

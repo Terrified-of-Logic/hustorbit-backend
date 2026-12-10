@@ -84,7 +84,7 @@ func (a *api) deleteAIChat(c *gin.Context) {
 		validationError(c, "sessionId", "会话标识不合法")
 		return
 	}
-	if err := a.store.CancelSessionExtraction(c.Request.Context(), currentUser(c).ID, id); err != nil {
+	if err := a.store.DeleteAIChatSession(c.Request.Context(), currentUser(c).ID, id); err != nil {
 		a.fail(c, err)
 		return
 	}

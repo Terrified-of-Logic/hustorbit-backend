@@ -56,7 +56,8 @@ type policyQuery struct {
 	Cohort  int    `json:"cohort"`
 }
 
-func (a *api) aiTools(userID int64, settings store.AISettings) []agent.Tool {
+func (a *api) aiTools(user store.User, settings store.AISettings) []agent.Tool {
+	userID := user.ID
 	tools := []agent.Tool{
 		aiTool("search_competitions", "按比赛名称、别名或方向查竞赛，可用空字符串浏览部分赛事",
 			`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`, a.aiSearchCompetitions),
@@ -70,6 +71,11 @@ func (a *api) aiTools(userID int64, settings store.AISettings) []agent.Tool {
 	if !settings.Personalization {
 		return tools
 	}
+	tools = append(tools, aiPersonalTool("get_user_info",
+		"读取当前账号的昵称、注册时间、角色和冰岩连接状态，并在画像授权时补充学院、专业、入学年份、目标届别、年级、兴趣、目标和每周投入。未获授权的字段不会返回。",
+		func(ctx context.Context) (agent.ToolResult, error) {
+			return a.aiUserInfo(ctx, user, settings)
+		}))
 	consent := settings.Consent
 	if consent.ShareProfile {
 		tools = append(tools, aiPersonalTool("get_profile_summary", "读取当前用户已确认的学业画像摘要", func(ctx context.Context) (agent.ToolResult, error) {
@@ -205,6 +211,44 @@ func (a *api) aiRecognition(ctx context.Context, args recognitionQuery) (agent.T
 		}
 	}
 	return result, nil
+}
+
+func (a *api) aiUserInfo(ctx context.Context, user store.User, settings store.AISettings) (agent.ToolResult, error) {
+	info := map[string]any{
+		"nickname":          user.Username,
+		"createdAt":         user.CreatedAt.In(beijing).Format(time.RFC3339),
+		"roles":             accountRoles(user.Role),
+		"profileAuthorized": settings.Consent.ShareProfile,
+	}
+	binding, err := a.store.BingyanBinding(ctx, user.ID)
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	info["bingyanConnected"] = binding.Status == "connected"
+	if !settings.Consent.ShareProfile {
+		return agent.ToolResult{Data: info}, nil
+	}
+	profile, err := a.store.Profile(ctx, user.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return agent.ToolResult{Data: info}, nil
+	}
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	value := profileOf(profile)
+	if value == nil {
+		return agent.ToolResult{Data: info}, nil
+	}
+	hours, err := a.store.EffectiveWeeklyHours(ctx, user.ID, time.Now())
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	info["profile"] = map[string]any{
+		"college": value.College, "major": value.Major, "enrollmentYear": value.EnrollmentYear,
+		"targetCohort": value.TargetCohort, "grade": value.Grade, "interests": value.Interests,
+		"target": value.Target, "weeklyHours": hours,
+	}
+	return agent.ToolResult{Data: info}, nil
 }
 
 func (a *api) aiProfile(ctx context.Context, userID int64) (agent.ToolResult, error) {

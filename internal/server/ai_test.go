@@ -61,9 +61,13 @@ func TestAIConsentPersistence(t *testing.T) {
 
 func TestAgentUsesOnlyAuthorizedContext(t *testing.T) {
 	const key = "opencode-test-secret"
+	type upstreamMessage struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}
 	type request struct {
 		Model    string            `json:"model"`
-		Messages []json.RawMessage `json:"messages"`
+		Messages []upstreamMessage `json:"messages"`
 		Tools    json.RawMessage   `json:"tools"`
 	}
 	type captured struct {
@@ -84,23 +88,29 @@ func TestAgentUsesOnlyAuthorizedContext(t *testing.T) {
 			t.Error("incorrect OpenCode Go request")
 		}
 		requests <- captured{req, r.Header.Get("X-OpenCode-Session")}
-		if strings.Contains(string(req.Messages[1]), "provider denies") {
+		last := req.Messages[len(req.Messages)-1]
+		if last.Role != "user" {
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"测试回答","reasoning_content":"internal reasoning"}}]}`)
+			return
+		}
+		switch {
+		case strings.Contains(last.Content, "provider denies"):
 			w.WriteHeader(http.StatusForbidden)
 			fmt.Fprint(w, key)
 			return
-		}
-		if strings.Contains(string(req.Messages[1]), "revoke now") && len(req.Messages) == 2 {
-			(<-revocations)()
-		}
-		if len(req.Messages) == 2 {
-			if strings.Contains(string(req.Messages[1]), "policy lookup") {
-				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_2","type":"function","function":{"name":"find_policy_clauses","arguments":"{\"college\":\"物理学院\",\"cohort\":2027}"}}]}}]}`)
-				return
+		case strings.Contains(last.Content, "revoke now"):
+			select {
+			case revoke := <-revocations:
+				revoke()
+			default:
 			}
-			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_profile_summary","arguments":"{}"}}]}}]}`)
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"测试回答","reasoning_content":"internal reasoning"}}]}`)
 			return
+		case strings.Contains(last.Content, "policy lookup"):
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_2","type":"function","function":{"name":"find_policy_clauses","arguments":"{\"college\":\"物理学院\",\"cohort\":2027}"}}]}}]}`)
+		default:
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_profile_summary","arguments":"{}"}}]}}]}`)
 		}
-		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"测试回答","reasoning_content":"internal reasoning"}}]}`)
 	}))
 	t.Cleanup(provider.Close)
 	db, _ := openContractServer(t, filepath.Join(t.TempDir(), "agent.db"))
@@ -133,7 +143,7 @@ func TestAgentUsesOnlyAuthorizedContext(t *testing.T) {
 		if strings.Contains(string(first.Tools), `"get_profile_summary"`) != wantProfile || strings.Contains(string(first.Tools), `"get_grade_summary"`) {
 			t.Fatalf("tools do not reflect consent: %s", first.Tools)
 		}
-		result := string(second.Messages[len(second.Messages)-1])
+		result := second.Messages[len(second.Messages)-1].Content
 		if strings.Contains(result, "ALICE_ONLY") != wantProfile || strings.Contains(result, "tool_unavailable") == wantProfile {
 			t.Fatalf("unexpected tool result: %s", result)
 		}

@@ -40,14 +40,14 @@ func mockExtractionProvider(t *testing.T, extract func(*http.Request) string) *h
 			ResponseFormat struct{ Type string } `json:"response_format"`
 			Messages       []struct{ Role, Content string }
 		}
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.Model != "deepseek-v4.1-flash" || len(input.Messages) != 2 {
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.Model != "deepseek-v4.1-flash" {
 			t.Error("unexpected extraction model request")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		answer := "收到"
 		if input.ResponseFormat.Type == "json_object" {
-			if input.Messages[1].Role != "user" || !strings.Contains(input.Messages[1].Content, "每周能投入 5 小时") ||
+			if len(input.Messages) != 2 || input.Messages[1].Role != "user" || !strings.Contains(input.Messages[1].Content, "每周能投入 5 小时") ||
 				strings.Contains(input.Messages[1].Content, "原有兴趣") || !strings.Contains(input.Messages[0].Content, "JSON") {
 				t.Error("extractor did not receive just the user message and instructions")
 			}
@@ -196,17 +196,22 @@ func TestProfileCorrectionCandidates(t *testing.T) {
 	answers := map[string]string{}
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
-			Messages []struct{ Role, Content string }
+			ResponseFormat struct{ Type string } `json:"response_format"`
+			Messages       []struct{ Role, Content string }
 		}
-		answer := `{"candidates":[],"clarifications":[]}`
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || len(input.Messages) != 2 ||
-			input.Messages[0].Role != "system" || input.Messages[1].Role != "user" {
-			t.Error("extractor did not receive instructions and one user message")
-		} else {
-			for message, stub := range answers {
-				if strings.Contains(input.Messages[1].Content, message) {
-					answer = stub
-					break
+		answer := "收到"
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			t.Error("unexpected extraction model request")
+		} else if input.ResponseFormat.Type == "json_object" {
+			answer = `{"candidates":[],"clarifications":[]}`
+			if len(input.Messages) != 2 || input.Messages[0].Role != "system" || input.Messages[1].Role != "user" {
+				t.Error("extractor did not receive instructions and one user message")
+			} else {
+				for message, stub := range answers {
+					if strings.Contains(input.Messages[1].Content, message) {
+						answer = stub
+						break
+					}
 				}
 			}
 		}

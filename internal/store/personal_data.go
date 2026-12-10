@@ -22,6 +22,7 @@ var exportQueries = map[string]string{
 	"extracurricularCredits":  `SELECT json_group_array(json_object('curriculumId',curriculum_id,'name',name,'pool',pool,'credits',credits)) FROM extracurricular_credits WHERE user_id = ?`,
 	"courseCredits":           `SELECT json_group_array(json_object('courseId',course_id,'value',value,'source',source)) FROM course_credit_confirmations WHERE user_id = ?`,
 	"conversations":           `SELECT json_group_array(json_object('sessionId',session_id,'messageId',message_id,'message',message,'status',status)) FROM profile_extraction_jobs WHERE user_id = ?`,
+	"chatTurns":               `SELECT json_group_array(json_object('sessionId',session_id,'messageId',message_id,'message',question,'reply',reply,'sources',json(sources),'createdAt',created_at)) FROM ai_chat_turns WHERE user_id = ?`,
 	"weekHours":               `SELECT json_group_array(json_object('weekStart',week_start,'hours',hours,'source',source)) FROM profile_week_hours WHERE user_id = ?`,
 	"notificationPreferences": `SELECT json_group_object(event_type,enabled) FROM notification_preferences WHERE user_id = ?`,
 }
@@ -57,7 +58,10 @@ func (s *Store) ClearPersonalData(ctx context.Context, userID int64, scope strin
 	case "scenarios":
 		statements = []string{"DELETE FROM academic_scenarios WHERE user_id=?"}
 	case "conversations":
-		statements = []string{"DELETE FROM profile_extraction_jobs WHERE user_id=?"}
+		statements = []string{
+			"DELETE FROM ai_chat_turns WHERE user_id=?",
+			"DELETE FROM profile_extraction_jobs WHERE user_id=?",
+		}
 	case "profile-fields":
 		statements = []string{
 			`UPDATE student_profiles SET preferences_json='{}',field_meta_json='{}',version=version+1,updated_at=unixepoch()*1000 WHERE user_id=?`,
