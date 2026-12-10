@@ -12,6 +12,8 @@ HOST=127.0.0.1 go run .
 
 默认监听 `8080`，数据保存在 `data/hustorbit.db`，可用 `DATABASE_PATH` 指定位置。部署时设置 `APP_ENV=production` 和至少 32 字节的随机 `JWT_SECRET`。开发环境未配置密钥时会在启动时生成临时密钥，重启后需重新登录。需要跨重启保留 JWT 时使用同一个 `JWT_SECRET`。
 
+登录失败会限流：同一昵称 15 分钟内失败 5 次、或同一 IP 失败 20 次，返回 `429 AUTH_TOO_MANY_ATTEMPTS`。按 IP 计数依赖真实客户端地址。默认不信任任何代理，`X-Forwarded-For` 会被忽略。部署在反向代理后面时，用 `TRUSTED_PROXIES` 填代理的 IP 或 CIDR（逗号分隔），否则所有请求都会算作代理的 IP。
+
 ## 前后端联调
 
 将 `hustorbit`、`hustorbit-backend` 和 `hustorbit-data` 放在同一目录。先在后端目录导入数据并启动服务。

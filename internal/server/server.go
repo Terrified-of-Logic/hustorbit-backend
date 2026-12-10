@@ -4,6 +4,7 @@ package server
 import (
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -42,6 +43,11 @@ func New(cfg config.Config, logger *slog.Logger, database *store.Store) (*Server
 	}
 	api := &api{store: database, logger: logger, signingKey: key, secureCookies: cfg.Env != "development", bingyan: upstream, agent: assistant, loginLimit: newLoginLimiter()}
 	router := gin.New()
+	// gin 默认信任所有代理，客户端可以伪造 X-Forwarded-For 绕过按 IP 的登录限流。
+	// 只信任显式配置的代理；未配置时 ClientIP 就是连接地址。
+	if err := router.SetTrustedProxies(cfg.TrustedProxies); err != nil {
+		return nil, fmt.Errorf("TRUSTED_PROXIES: %w", err)
+	}
 	protection := http.NewCrossOriginProtection()
 	router.Use(requestLogger(logger), gin.CustomRecoveryWithWriter(io.Discard, api.recover))
 	router.Use(func(c *gin.Context) {

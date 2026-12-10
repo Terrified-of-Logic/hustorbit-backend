@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -18,7 +19,10 @@ type Config struct {
 	JWTSecret            string
 	BingyanBaseURL       string
 	BingyanEncryptionKey string
-	AI                   AIConfig
+	// TrustedProxies 是可信反向代理的 IP 或 CIDR。为空时不信任任何代理，
+	// 客户端 IP 只取 TCP 连接地址，X-Forwarded-For 一律忽略。
+	TrustedProxies []string
+	AI             AIConfig
 	ReadTimeout          time.Duration
 	WriteTimeout         time.Duration
 	ShutdownPeriod       time.Duration
@@ -59,6 +63,7 @@ func Load() (Config, error) {
 		JWTSecret:            os.Getenv("JWT_SECRET"),
 		BingyanBaseURL:       envString("BINGYAN_BASE_URL", "https://open-api.bingyan.net"),
 		BingyanEncryptionKey: os.Getenv("BINGYAN_ENCRYPTION_KEY"),
+		TrustedProxies:       envList("TRUSTED_PROXIES"),
 		AI:                   ai,
 		ReadTimeout:          readTimeout,
 		WriteTimeout:         writeTimeout,
@@ -76,6 +81,17 @@ func envString(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// envList 读取逗号分隔的列表，忽略空项。
+func envList(key string) []string {
+	var items []string
+	for _, item := range strings.Split(os.Getenv(key), ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			items = append(items, item)
+		}
+	}
+	return items
 }
 
 func envInt(key string, fallback int) (int, error) {
