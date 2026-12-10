@@ -187,10 +187,14 @@ install -m 600 config/ai.example.json config/ai.local.json
 | --- | --- |
 | `GET /api/v1/ai/consent` | 读取 `shareProfile`、`shareCourses`、`shareGrades`、`shareSchedule` 和 `extractProfile`，初始均为 `false`。`GET /api/v1/me` 同步返回这些值。 |
 | `PUT /api/v1/ai/consent` | 提交四项上下文授权。可同时提交 `extractProfile` 授权后台画像提取，以及 `personalization` 控制 Agent 个性化工具。省略的可选开关沿用已有值。 |
-| `POST /api/v1/ai/chat` | 提交 `{"message":"物理学院 2027 届的推免学业口径是什么？"}`，可选 `sessionId` 和 `messageId`。返回 `answer`、`sources`、`model`、`sessionId` 和 `messageId`。重试同一消息时复用 `messageId` 可避免重复入队。 |
+| `POST /api/v1/ai/chat` | 提交 `{"message":"物理学院 2027 届的推免学业口径是什么？"}`，可选 `sessionId`、`messageId`、`academic` 和 `history`。返回回答、来源、`historyProof` 及本次生成的场景或备赛草稿。重试同一消息时复用 `messageId` 可避免重复入队。 |
 | `DELETE /api/v1/ai/chat/:sessionId` | 清理当前账号此会话的提取任务和候选，返回 `204`。 |
 
-消息正文会发给模型。公共工具可查竞赛和已发布推免条款。个人摘要工具按当前授权开放，包括画像、同步课程的名称与学期、成绩记录数量与学分合计，以及课表的周次和节次。关闭 `personalization` 后只开放公共工具。对话过程中授权版本发生变化时，后续模型调用停止，接口返回 `409 AI_CONSENT_CHANGED`。
+消息正文会发给模型。公共工具可以查竞赛、学院认定及已发布推免条款，也可以依据赛事已核验且尚未到期的节点生成备赛草稿。个人工具按当前授权提供摘要。开启成绩摘要后可查学业页算出的实际加权，再开启课程摘要可做指定在修课的分数推演。培养方案缺口和目标所需均分还需要画像授权。关闭 `personalization` 后只开放公共工具。
+
+页面最多带回两轮已签名的问答用于追问。签名与账号、会话和授权版本绑定，授权变更后旧上下文不再用于模型请求。正在进行的回答在检测到授权变更时返回 `409 AI_CONSENT_CHANGED`。
+
+草稿在页面预览，由用户确认后调用保存接口。推演通过 `POST /api/v1/scenarios` 创建，可传草稿 ID 作为 `requestId`，重复确认返回同一条记录。备赛通过 `POST /api/v1/plans/:competitionId/tasks` 追加 `{version, tasks}`，保留原任务，将赛事加入个人计划，重复任务 ID 不重复添加。赛事版本变更后要求重新核对。
 
 ### 异步画像候选
 
@@ -227,6 +231,6 @@ DATABASE_PATH=/path/to/hustorbit.db go run . set-role <昵称> operator
 
 管理员使用 `admin` 并可执行内容回滚。内容发布时核对草稿版本，批量更新预览后生成草稿。运行中的服务继续用相同的数据库和已有密钥。公开内容维护流程在数据仓库 `data/UPDATE.md`。
 
-`/home` 聚合比赛、资料、待办、热点和学分进度。学生账号的日程、手动课程、难度、推演、通知偏好和队伍存入同一个 SQLite 数据库。关闭冰岩连接后仍可手动使用课程。普通 AI 对话仅在页面会话中显示，后端另行管理经授权的画像提取任务与候选。
+`/home` 聚合比赛、资料、待办、热点和学分进度。学生账号的日程、手动课程、难度、推演、通知偏好和队伍存入同一个 SQLite 数据库。关闭冰岩连接后仍可手动使用课程。普通 AI 对话和未确认草稿留在页面会话中，后端保存用户确认的场景及备赛任务，并管理经授权的画像提取任务与候选。
 
 `cards` 里的比赛卡片在开启个性化时带 `fit`、`reason` 和 `unknowns`，取前 4 张；关闭个性化时卡片不带这些字段，按报名截止时间排序。

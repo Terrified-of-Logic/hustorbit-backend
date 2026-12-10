@@ -93,6 +93,7 @@ func New(cfg config.Config, logger *slog.Logger, database *store.Store) (*Server
 	account.DELETE("/favorites/competitions/:id", api.requireBearer, api.updateFavorite)
 	account.GET("/plans/:competitionId", api.requireBearer, api.getPlan)
 	account.PUT("/plans/:competitionId/tasks", api.requireBearer, api.savePlanTasks)
+	account.POST("/plans/:competitionId/tasks", api.requireBearer, api.savePlanTasks)
 	account.POST("/plans/:competitionId/acknowledge", api.requireBearer, api.acknowledgePlan)
 	account.GET("/curricula", api.requireBearer, api.listCurricula)
 	account.GET("/curricula/:id", api.requireBearer, api.getCurriculum)

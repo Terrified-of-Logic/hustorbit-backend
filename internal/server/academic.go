@@ -1,8 +1,12 @@
 package server
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -244,10 +248,14 @@ func (a *api) listScenarios(c *gin.Context) {
 }
 
 func (a *api) saveScenario(c *gin.Context) {
-	var input academic.ScenarioInput
-	if !readJSON(c, &input) {
+	var request struct {
+		academic.ScenarioInput
+		RequestID string `json:"requestId,omitempty"`
+	}
+	if !readJSON(c, &request) {
 		return
 	}
+	input := request.ScenarioInput
 	input.Name = strings.TrimSpace(input.Name)
 	input.PolicyID = strings.TrimSpace(input.PolicyID)
 	if field, message := scenarioValidation(input); field != "" {
@@ -255,7 +263,18 @@ func (a *api) saveScenario(c *gin.Context) {
 		return
 	}
 	id := c.Param("id")
-	item, err := a.store.SaveScenario(c.Request.Context(), currentUser(c).ID, id, input)
+	userID := currentUser(c).ID
+	var createID string
+	if request.RequestID != "" {
+		if id != "" || !aiSessionID.MatchString(request.RequestID) {
+			validationError(c, "requestId", "创建场景的请求标识须为 1–64 位字母、数字、连字符或下划线")
+			return
+		}
+		digest := hmac.New(sha256.New, a.signingKey)
+		fmt.Fprintf(digest, "scenario:%d:%s", userID, request.RequestID)
+		createID = "sc_" + hex.EncodeToString(digest.Sum(nil))
+	}
+	item, err := a.store.SaveScenario(c.Request.Context(), userID, id, input, createID)
 	if errors.Is(err, store.ErrScenarioPolicy) {
 		validationError(c, "policyId", "请选择已发布的口径或使用通用估算")
 		return

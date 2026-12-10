@@ -99,13 +99,18 @@ type message struct {
 	CallID    string     `json:"tool_call_id,omitempty"`
 }
 
+type Exchange struct {
+	Question string
+	Reply    string
+}
+
 type Answer struct {
 	Text    string   `json:"answer"`
 	Sources []Source `json:"sources"`
 }
 
 // Run checks consent before sending each model request and returning an answer.
-func (s *Service) Run(ctx context.Context, session, system, prompt string, tools []Tool, checkConsent func(context.Context) error) (Answer, error) {
+func (s *Service) Run(ctx context.Context, session, system, prompt string, history []Exchange, tools []Tool, checkConsent func(context.Context) error) (Answer, error) {
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
@@ -122,10 +127,14 @@ func (s *Service) Run(ctx context.Context, session, system, prompt string, tools
 		defs = append(defs, def)
 		byName[tool.Name] = tool
 	}
-	conversation := []message{{Role: "system", Content: system}, {Role: "user", Content: prompt}}
+	conversation := []message{{Role: "system", Content: system}}
+	for _, turn := range history {
+		conversation = append(conversation, message{Role: "user", Content: turn.Question}, message{Role: "assistant", Content: turn.Reply})
+	}
+	conversation = append(conversation, message{Role: "user", Content: prompt})
 	sources := []Source{}
 	seen := make(map[string]bool)
-	const maxRequests = 3
+	const maxRequests = 4
 	for round := range maxRequests {
 		if err := checkConsent(ctx); err != nil {
 			return Answer{}, err

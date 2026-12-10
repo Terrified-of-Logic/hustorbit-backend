@@ -58,7 +58,9 @@ func (a *api) getPlan(c *gin.Context) {
 
 func (a *api) savePlanTasks(c *gin.Context) {
 	var input struct {
-		Tasks *[]planTaskInput `json:"tasks"`
+		Tasks     *[]planTaskInput `json:"tasks"`
+		Version   int              `json:"version,omitempty"`
+		UpdatedAt *time.Time       `json:"updatedAt,omitempty"`
 	}
 	if !readJSON(c, &input) {
 		return
@@ -68,6 +70,14 @@ func (a *api) savePlanTasks(c *gin.Context) {
 		return
 	}
 
+	options := store.PlanWriteOptions{IfUpdatedAt: input.UpdatedAt}
+	if c.Request.Method == http.MethodPost {
+		if input.Version < 1 || len(*input.Tasks) == 0 || len(*input.Tasks) > 12 {
+			validationError(c, "tasks", "请提供赛事版本和 1–12 条待追加任务")
+			return
+		}
+		options.AppendVersion = input.Version
+	}
 	tasks := make([]store.PlanTask, 0, len(*input.Tasks))
 	seen := make(map[string]bool, len(*input.Tasks))
 	for i, item := range *input.Tasks {
@@ -82,10 +92,12 @@ func (a *api) savePlanTasks(c *gin.Context) {
 		})
 	}
 
-	plan, err := a.store.SavePlanTasks(c.Request.Context(), currentUser(c).ID, c.Param("competitionId"), tasks)
+	plan, err := a.store.SavePlanTasks(c.Request.Context(), currentUser(c).ID, c.Param("competitionId"), tasks, options)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		validationError(c, "competitionId", "赛事不存在")
+	case errors.Is(err, store.ErrPlanChanged):
+		respondError(c, http.StatusConflict, "PLAN_CHANGED", "赛事或备赛计划已更新，请重新核对")
 	case errors.Is(err, store.ErrPlanNode):
 		validationError(c, "tasks", "受影响节点需属于当前赛事")
 	case err != nil:

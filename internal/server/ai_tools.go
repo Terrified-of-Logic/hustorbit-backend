@@ -44,6 +44,13 @@ type competitionQuery struct {
 type competitionID struct {
 	ID string `json:"id"`
 }
+type recognitionQuery struct {
+	ID      string `json:"id"`
+	College string `json:"college"`
+	Major   string `json:"major,omitempty"`
+	Cohort  int    `json:"cohort"`
+}
+
 type policyQuery struct {
 	College string `json:"college"`
 	Cohort  int    `json:"cohort"`
@@ -57,6 +64,8 @@ func (a *api) aiTools(userID int64, settings store.AISettings) []agent.Tool {
 			`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}`, a.aiCompetition),
 		aiTool("find_policy_clauses", "按学院全称与毕业届别查已发布推免学业口径及条款",
 			`{"type":"object","properties":{"college":{"type":"string"},"cohort":{"type":"integer"}},"required":["college","cohort"],"additionalProperties":false}`, a.aiPolicy),
+		aiTool("find_competition_recognition", "按赛事届次、学院、专业和推免届别查竞赛奖励认定，区分本届与历史参考；缺条款时保持待核实。",
+			`{"type":"object","properties":{"id":{"type":"string"},"college":{"type":"string"},"major":{"type":"string"},"cohort":{"type":"integer"}},"required":["id","college","cohort"],"additionalProperties":false}`, a.aiRecognition),
 	}
 	if !settings.Personalization {
 		return tools
@@ -171,6 +180,31 @@ func (a *api) aiPolicy(ctx context.Context, args policyQuery) (agent.ToolResult,
 		return agent.ToolResult{Status: "unverified"}, nil
 	}
 	return agent.ToolResult{Data: verified, Sources: sources}, nil
+}
+
+func (a *api) aiRecognition(ctx context.Context, args recognitionQuery) (agent.ToolResult, error) {
+	scope := recognitionScope{college: strings.TrimSpace(args.College), major: strings.TrimSpace(args.Major), cohort: args.Cohort}
+	if !cursorIDPattern.MatchString(args.ID) || scope.college == "" || scope.cohort < 1900 || scope.cohort > 9999 {
+		return agent.ToolResult{Status: "invalid_arguments"}, nil
+	}
+	record, err := a.store.Competition(ctx, args.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return agent.ToolResult{Status: "not_found"}, nil
+	}
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	rules := recognitionItems(record.Edition, scope, true)
+	result := agent.ToolResult{Status: "unverified", Data: rules}
+	for _, rule := range rules {
+		if !rule.Historical && rule.Status != "unverified" {
+			result.Status = "found"
+		}
+		if rule.Clause.SourceURL != "" {
+			result.Sources = append(result.Sources, agent.Source{Title: rule.Clause.Section, URL: rule.Clause.SourceURL})
+		}
+	}
+	return result, nil
 }
 
 func (a *api) aiProfile(ctx context.Context, userID int64) (agent.ToolResult, error) {

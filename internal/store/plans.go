@@ -11,7 +11,10 @@ import (
 	"hustorbit-backend/internal/competition"
 )
 
-var ErrPlanNode = errors.New("task references an unknown official node")
+var (
+	ErrPlanNode    = errors.New("task references an unknown official node")
+	ErrPlanChanged = errors.New("plan or competition changed")
+)
 
 type PlanTask struct {
 	ID      string  `json:"id"`
@@ -70,7 +73,14 @@ func readPlan(ctx context.Context, db queryer, userID int64, editionID string) (
 	return plan, nil
 }
 
-func (s *Store) SavePlanTasks(ctx context.Context, userID int64, editionID string, tasks []PlanTask) (CompetitionPlan, error) {
+type PlanWriteOptions struct {
+	// AppendVersion pins an append to the published competition used for the preview.
+	AppendVersion int
+	// IfUpdatedAt protects a full replacement made from a previously read plan.
+	IfUpdatedAt *time.Time
+}
+
+func (s *Store) SavePlanTasks(ctx context.Context, userID int64, editionID string, tasks []PlanTask, options PlanWriteOptions) (CompetitionPlan, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return CompetitionPlan{}, err
@@ -80,6 +90,24 @@ func (s *Store) SavePlanTasks(ctx context.Context, userID int64, editionID strin
 	if err != nil {
 		return CompetitionPlan{}, err
 	}
+	if options.IfUpdatedAt != nil && !options.IfUpdatedAt.Equal(plan.UpdatedAt) {
+		return CompetitionPlan{}, ErrPlanChanged
+	}
+	if options.AppendVersion != 0 {
+		var changed bool
+		tasks, changed = appendNewPlanTasks(plan.Tasks, tasks)
+		if !changed {
+			return plan, nil
+		}
+		if plan.version != options.AppendVersion || plan.Current.PublicationStatus != "published" {
+			return CompetitionPlan{}, ErrPlanChanged
+		}
+		// Personal plans are navigated from the favorites list.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO competition_favorites (user_id, edition_id, created_at)
+			VALUES (?, ?, ?) ON CONFLICT (user_id, edition_id) DO NOTHING`, userID, editionID, time.Now().UnixMilli()); err != nil {
+			return CompetitionPlan{}, err
+		}
+	}
 	if err := plan.updateTasks(tasks); err != nil {
 		return CompetitionPlan{}, err
 	}
@@ -87,19 +115,33 @@ func (s *Store) SavePlanTasks(ctx context.Context, userID int64, editionID strin
 	if err != nil {
 		return CompetitionPlan{}, err
 	}
-	now := time.Now()
+	updatedAt := max(time.Now().UnixMilli(), plan.UpdatedAt.UnixMilli()+1)
 	_, err = tx.ExecContext(ctx, `INSERT INTO competition_plans
 		(user_id, edition_id, acknowledged_version, tasks, updated_at) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (user_id, edition_id) DO UPDATE SET tasks = excluded.tasks, updated_at = excluded.updated_at`,
-		userID, editionID, plan.version, string(encoded), now.UnixMilli())
+		userID, editionID, plan.version, string(encoded), updatedAt)
 	if err != nil {
 		return CompetitionPlan{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return CompetitionPlan{}, err
 	}
-	plan.UpdatedAt = time.UnixMilli(now.UnixMilli())
+	plan.UpdatedAt = time.UnixMilli(updatedAt)
 	return plan, nil
+}
+
+func appendNewPlanTasks(existing, incoming []PlanTask) ([]PlanTask, bool) {
+	seen := make(map[string]bool, len(existing))
+	for _, task := range existing {
+		seen[task.ID] = true
+	}
+	tasks := existing
+	for _, task := range incoming {
+		if !seen[task.ID] {
+			tasks = append(tasks, task)
+		}
+	}
+	return tasks, len(tasks) != len(existing)
 }
 
 func (p *CompetitionPlan) updateTasks(tasks []PlanTask) error {

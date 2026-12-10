@@ -33,7 +33,7 @@ func (s *Store) Scenarios(ctx context.Context, userID int64) ([]academic.Scenari
 	return items, rows.Err()
 }
 
-func (s *Store) SaveScenario(ctx context.Context, userID int64, id string, input academic.ScenarioInput) (academic.Scenario, error) {
+func (s *Store) SaveScenario(ctx context.Context, userID int64, id string, input academic.ScenarioInput, createID string) (academic.Scenario, error) {
 	courses, err := json.Marshal(input.CourseIDs)
 	if err != nil {
 		return academic.Scenario{}, err
@@ -47,6 +47,16 @@ func (s *Store) SaveScenario(ctx context.Context, userID int64, id string, input
 		return academic.Scenario{}, err
 	}
 	defer tx.Rollback()
+	if id == "" && createID != "" {
+		existing, err := scanScenario(tx.QueryRowContext(ctx, "SELECT "+scenarioColumns+
+			" FROM academic_scenarios WHERE user_id = ? AND id = ?", userID, createID))
+		switch {
+		case err == nil:
+			return existing, nil
+		case !errors.Is(err, sql.ErrNoRows):
+			return academic.Scenario{}, err
+		}
+	}
 	if input.PolicyID != "" {
 		var exists bool
 		err := tx.QueryRowContext(ctx, `SELECT EXISTS (
@@ -61,10 +71,13 @@ func (s *Store) SaveScenario(ctx context.Context, userID int64, id string, input
 	now := time.Now().UnixMilli()
 	var row *sql.Row
 	if id == "" {
+		if createID == "" {
+			createID = "sc_" + rand.Text()
+		}
 		row = tx.QueryRowContext(ctx, `INSERT INTO academic_scenarios
 			(user_id, id, policy_id, name, course_ids, expected, updated_at)
 			VALUES (?, ?, NULLIF(?, ''), ?, ?, ?, ?) RETURNING `+scenarioColumns,
-			userID, "sc_"+rand.Text(), input.PolicyID, input.Name, string(courses), string(expected), now)
+			userID, createID, input.PolicyID, input.Name, string(courses), string(expected), now)
 	} else {
 		row = tx.QueryRowContext(ctx, `UPDATE academic_scenarios SET policy_id = NULLIF(?, ''), name = ?, course_ids = ?,
 			expected = ?, stale = 0, updated_at = ? WHERE user_id = ? AND id = ? RETURNING `+scenarioColumns,
