@@ -17,15 +17,23 @@ import (
 )
 
 type homeCard struct {
-	ID       string  `json:"id"`
-	Type     string  `json:"type"`
-	Title    string  `json:"title"`
-	TargetID string  `json:"targetId"`
-	Reason   string  `json:"reason"`
-	Status   string  `json:"status,omitempty"`
-	DueDate  *string `json:"dueDate,omitempty"`
-	URL      string  `json:"url,omitempty"`
-	rank     int
+	ID       string   `json:"id"`
+	Type     string   `json:"type"`
+	Title    string   `json:"title"`
+	TargetID string   `json:"targetId"`
+	Reason   string   `json:"reason"`
+	Status   string   `json:"status,omitempty"`
+	DueDate  *string  `json:"dueDate,omitempty"`
+	URL      string   `json:"url,omitempty"`
+	Fit      *int     `json:"fit,omitempty"`
+	Unknowns []string `json:"unknowns,omitempty"`
+}
+
+func fitOf(card homeCard) int {
+	if card.Fit == nil {
+		return 0
+	}
+	return *card.Fit
 }
 
 type homeHotPost struct {
@@ -75,42 +83,34 @@ func (a *api) home(c *gin.Context) {
 		return strings.Compare(date(left), date(right))
 	})
 	cards := []homeCard{}
+	scored, err := a.newRanking(ctx, user.ID, profile, scope, now)
+	if err != nil {
+		a.fail(c, err)
+		return
+	}
 	for _, edition := range editions {
 		item, ok := toCompetitionItem(edition.Edition, now)
 		id := "competition:" + edition.ID
 		if !ok || item.Status != "open" || hidden[id] {
 			continue
 		}
-		rank, reason := 0, "当前可报名"
-		if settings.Personalization {
-			profileGrade := ""
-			if shown := profileOf(profile); shown != nil {
-				profileGrade = shown.Grade
-			}
-			if profileGrade != "" && len(item.EligibleGrades) > 0 && !slices.Contains(item.EligibleGrades, profileGrade) {
+		reason, unknowns := "当前可报名", []string(nil)
+		var fit *int
+		if scored.personalized {
+			ranked := scored.apply(edition.Edition, &item, now)
+			if !ranked.Eligible {
 				continue
 			}
-			factors := []string{}
-			if dispositionMatches(edition.Edition, scope) {
-				rank += 10
-				factors = append(factors, "学院推免规则列明")
-			}
-			for _, topic := range item.Direction {
-				if slices.Contains(profile.Interests, topic) {
-					rank += 3
-					factors = append(factors, "匹配兴趣："+topic)
-				}
-			}
-			if len(factors) > 0 {
-				reason = strings.Join(factors, " · ")
-			}
+			reason, unknowns = ranked.Reason, ranked.Unknowns
+			value := ranked.Fit
+			fit = &value
 		}
 		cards = append(cards, homeCard{ID: id, Type: "competition", Title: item.Name, TargetID: item.ID, Reason: reason,
-			Status: item.Status, DueDate: item.RegistrationEnd, rank: rank})
+			Status: item.Status, DueDate: item.RegistrationEnd, Fit: fit, Unknowns: unknowns})
 	}
 	slices.SortFunc(cards, func(left, right homeCard) int {
-		if left.rank != right.rank {
-			return right.rank - left.rank
+		if byFit := fitOf(right) - fitOf(left); byFit != 0 {
+			return byFit
 		}
 		date := func(card homeCard) string {
 			if card.DueDate == nil {

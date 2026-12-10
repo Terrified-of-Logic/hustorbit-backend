@@ -5,14 +5,13 @@ import (
 	"errors"
 	"net/http"
 	"slices"
-	"strings"
 
 	"github.com/gin-gonic/gin"
-	"golang.org/x/text/unicode/norm"
 
 	"hustorbit-backend/internal/academic"
 	"hustorbit-backend/internal/bingyan"
 	"hustorbit-backend/internal/store"
+	"hustorbit-backend/internal/textmatch"
 )
 
 type creditInfo struct {
@@ -56,10 +55,6 @@ func (a *api) loadCreditContext(ctx context.Context, binding store.BingyanBindin
 	return data, err
 }
 
-func normalizedCourseName(value string) string {
-	return strings.ToLower(strings.Join(strings.Fields(norm.NFKC.String(value)), ""))
-}
-
 func (data creditContext) resolve(refs []store.CourseRef, fromCatalog *creditCandidate) creditResolution {
 	ref := refs[0]
 	gradeCandidates, codes := data.gradeCandidates(refs)
@@ -89,7 +84,7 @@ func (data creditContext) resolve(refs []store.CourseRef, fromCatalog *creditCan
 
 func (data creditContext) gradeCandidates(refs []store.CourseRef) ([]creditCandidate, map[string]bool) {
 	ref := refs[0]
-	name := normalizedCourseName(ref.Name)
+	name := textmatch.Normalize(ref.Name)
 	terms := make(map[string]bool)
 	for _, row := range refs {
 		if row.Term != "" {
@@ -103,7 +98,7 @@ func (data creditContext) gradeCandidates(refs []store.CourseRef) ([]creditCandi
 		}
 		if grade.CourseID == ref.ID {
 			exact = append(exact, grade)
-		} else if grade.CourseID == "" && normalizedCourseName(grade.Name) == name {
+		} else if grade.CourseID == "" && textmatch.Normalize(grade.Name) == name {
 			nameMatches = append(nameMatches, grade)
 		}
 	}
@@ -114,7 +109,7 @@ func (data creditContext) gradeCandidates(refs []store.CourseRef) ([]creditCandi
 			ambiguity = "课程学期尚未明确，需要核对成绩记录"
 		}
 		for _, other := range data.courses {
-			if other.ID != ref.ID && normalizedCourseName(other.Name) == name &&
+			if other.ID != ref.ID && textmatch.Normalize(other.Name) == name &&
 				(other.Term == "" || len(terms) == 0 || terms[other.Term]) {
 				ambiguity = "发现同名课程，需要核对任课教师"
 				break
@@ -147,7 +142,7 @@ func (data creditContext) curriculumCandidates(ref store.CourseRef, codes map[st
 	}
 	var exact, names []creditCandidate
 	seen := make(map[string]bool)
-	name := normalizedCourseName(ref.Name)
+	name := textmatch.Normalize(ref.Name)
 	for _, module := range data.curriculum.Modules {
 		for _, course := range module.Courses {
 			key := course.CourseKey
@@ -162,7 +157,7 @@ func (data creditContext) curriculumCandidates(ref store.CourseRef, codes map[st
 				Basis: data.curriculum.Version + "培养方案：" + course.Name + "（" + course.Code + "）"}
 			if codes[course.Code] {
 				exact = append(exact, candidate)
-			} else if name == normalizedCourseName(course.Name) {
+			} else if name == textmatch.Normalize(course.Name) {
 				names = append(names, candidate)
 			}
 		}
@@ -177,7 +172,7 @@ func (data creditContext) curriculumCandidates(ref store.CourseRef, codes map[st
 		}
 	} else if len(exact) == 0 && len(result) == 1 {
 		for _, other := range data.courses {
-			if other.ID != ref.ID && normalizedCourseName(other.Name) == name &&
+			if other.ID != ref.ID && textmatch.Normalize(other.Name) == name &&
 				(ref.Term == "" || other.Term == "" || ref.Term == other.Term) {
 				result[0].Ambiguity = "发现同名课程，需要核对课程代码和任课教师"
 				break

@@ -14,7 +14,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"hustorbit-backend/internal/competition"
 	"hustorbit-backend/internal/store"
 )
 
@@ -180,10 +179,6 @@ func (a *api) hideRecommendation(c *gin.Context) {
 		return
 	}
 	c.Status(http.StatusNoContent)
-}
-
-func dispositionMatches(edition competition.Edition, scope recognitionScope) bool {
-	return scope.college != "" && scope.cohort != 0 && listedRecognition(recognitionItems(edition, scope, false))
 }
 
 func (s *Server) RunNotifications(ctx context.Context) {

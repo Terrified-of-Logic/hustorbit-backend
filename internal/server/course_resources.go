@@ -13,6 +13,7 @@ import (
 
 	"hustorbit-backend/internal/bingyan"
 	"hustorbit-backend/internal/store"
+	"hustorbit-backend/internal/textmatch"
 )
 
 type materialItem struct {
@@ -80,17 +81,17 @@ func isWebURL(value string) bool {
 }
 
 func materialMatch(name string, item bingyan.Material) int {
-	normalized := normalizedCourseName(name)
-	if normalizedCourseName(item.Category.Name) == normalized ||
+	normalized := textmatch.Normalize(name)
+	if textmatch.Normalize(item.Category.Name) == normalized ||
 		slices.ContainsFunc(item.Category.Aliases, func(value string) bool {
-			return normalizedCourseName(value) == normalized
+			return textmatch.Normalize(value) == normalized
 		}) {
 		return 3
 	}
-	if slices.ContainsFunc(item.Tags, func(value string) bool { return normalizedCourseName(value) == normalized }) {
+	if slices.ContainsFunc(item.Tags, func(value string) bool { return textmatch.Normalize(value) == normalized }) {
 		return 2
 	}
-	if strings.Contains(normalizedCourseName(item.Title), normalized) {
+	if strings.Contains(textmatch.Normalize(item.Title), normalized) {
 		return 1
 	}
 	return 0

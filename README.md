@@ -196,11 +196,26 @@ install -m 600 config/ai.example.json config/ai.local.json
 
 用户开启独立的 `extractProfile` 后，发送的用户消息进入 SQLite 队列。服务启动时运行一个 worker，用同一 DeepSeek V4.1 Flash 模型提取兴趣、每周投入、组队偏好、想提升的课程、加权目标和推免意向。任务支持过期租约恢复与有限重试，结束后清理待提取正文。关闭 `extractProfile` 会清理该账号的任务和候选。已确认的画像由用户在画像设置中维护。
 
+候选是修正而不只是追加：
+
 | 路径 | 行为 |
 | --- | --- |
-| `GET /api/v1/profile/candidates` | 返回 `{"items":[...]}`，候选包含 `id`、`field`、`value`、`source`、`createdAt`、`sourceMessageId` 和 `baseProfileVersion`。兴趣和想提升的课程展示合并已有列表后的候选值。 |
-| `POST /api/v1/profile/candidates/:id/accept` | 确认单项候选并返回正式画像。字段在入队后已改动时返回 `409 PROFILE_CANDIDATE_CONFLICT`，尚未填写基础画像时返回 `409 PROFILE_REQUIRED`。确认后的字段在 `meta` 中标为 `source: ai`。 |
+| `GET /api/v1/profile/candidates` | 返回 `{"items":[...],"clarifications":[...],"weeklyHours":n}`。候选包含 `id`、`field`、`op`（`add`、`remove`、`set`）、`scope`（`profile`、`week`）、`value`（接受后的值）、`delta`（消息点名的内容）、`previous`（接受前的值）、`source`、`createdAt`、`sourceMessageId` 和 `baseProfileVersion`。`add` 和 `remove` 只用于兴趣和想提升的课程；单值字段只有 `set`。`clarifications` 是提取器指代不清时留下的问题和可能涉及的字段，不生成候选。`weeklyHours` 是本周生效的每周投入。 |
+| `POST /api/v1/profile/candidates/:id/accept` | 确认单项候选并返回正式画像。`scope: profile` 的候选要过字段版本校验：字段在入队后已改动时返回 `409 PROFILE_CANDIDATE_CONFLICT`，尚未填写基础画像时返回 `409 PROFILE_REQUIRED`，确认后的字段在 `meta` 中标为 `source: ai`。`scope: week` 的候选只写 `profile_week_hours` 里本周的投入，不改长期画像，也不需要基础画像。 |
 | `DELETE /api/v1/profile/candidates/:id` | 拒绝待确认候选，返回 `204`。 |
+| `DELETE /api/v1/profile/clarifications/:id` | 关掉一条澄清问题，返回 `204`。 |
+
+「这周只能拿两小时」生成 `scope: week` 的候选，确认后只影响本周的排序、备赛计划和 Agent 摘要里的每周投入；「以后不做数模了」生成 `interests` 的 `remove` 候选；「对，改成两小时」这种没说清哪一项的说法进 `clarifications`。
+
+### 共享排序规则
+
+`internal/recommend` 是比赛排序的唯一来源，`/home` 的卡片、`/competitions` 列表和 `/competitions/:id` 详情都走它。开启个性化时每个条目带 `eligible`、`fit`、`reason` 和 `unknowns`；关闭个性化时这些字段不出现，列表按报名截止时间排序。
+
+- **标签归一**：`HPC`、`超算`、`高性能计算` 归到同一个标签；其余按 NFKC、小写、去空白归一化后比较，完全相同记 1.0，互相包含记 0.9，否则取最长公共子序列的 Dice 系数，低于 0.6 不算命中；单字或超过 64 个字符的标签只接受完全相同。
+- **资格**：只有官方年级不符才过滤，条目带 `eligible: false` 和理由留在列表里；目录里没核实的内容进 `unknowns`，按中性分计入。
+- **权重**：兴趣 0.45、学院推免认定 0.20、组队方式 0.10、时间可行性 0.25。推免意向为真时认定升到 0.35、兴趣降到 0.40；为假时认定降到 0.05、组队升到 0.15；未填写时按默认值。
+- **软排序**：组队偏好和每周投入只加减分，不做过滤。
+- **理由**：一句人话，先说匹配再说冲突，例如「匹配超算兴趣，但你偏好单人，这场需要组队」。
 
 ### 运营后台与学生工作区
 
@@ -213,3 +228,5 @@ DATABASE_PATH=/path/to/hustorbit.db go run . set-role <昵称> operator
 管理员使用 `admin` 并可执行内容回滚。内容发布时核对草稿版本，批量更新预览后生成草稿。运行中的服务继续用相同的数据库和已有密钥。公开内容维护流程在数据仓库 `data/UPDATE.md`。
 
 `/home` 聚合比赛、资料、待办、热点和学分进度。学生账号的日程、手动课程、难度、推演、通知偏好和队伍存入同一个 SQLite 数据库。关闭冰岩连接后仍可手动使用课程。普通 AI 对话仅在页面会话中显示，后端另行管理经授权的画像提取任务与候选。
+
+`cards` 里的比赛卡片在开启个性化时带 `fit`、`reason` 和 `unknowns`，取前 4 张；关闭个性化时卡片不带这些字段，按报名截止时间排序。

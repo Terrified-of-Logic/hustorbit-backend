@@ -23,9 +23,37 @@ type ProfileExtractionJob struct {
 	Attempt            int
 }
 
+// ExtractedPreference is one field change the model read from a message.
+// Delta is the value the message names: the items to add or remove, or the
+// whole new value for a set. WeekStart is set by the server for a week-scoped
+// candidate; the model never supplies it.
 type ExtractedPreference struct {
-	Field string
-	Value json.RawMessage
+	Field     string
+	Op        string
+	Scope     string
+	WeekStart string
+	Delta     json.RawMessage
+}
+
+// ExtractedClarification is a statement the model could not attribute to one
+// field. It is surfaced as a question rather than turned into a guess.
+type ExtractedClarification struct {
+	Question string
+	Fields   []string
+}
+
+// beijingWeekStart is the Monday of the week containing now, in Beijing time.
+func beijingWeekStart(now time.Time) string {
+	day := now.In(time.FixedZone("Asia/Shanghai", 8*60*60))
+	// time.Weekday counts Sunday as 0; ISO weeks start on Monday.
+	offset := (int(day.Weekday()) + 6) % 7
+	return day.AddDate(0, 0, -offset).Format(time.DateOnly)
+}
+
+// isWeekStart reports whether value is a Monday in YYYY-MM-DD form.
+func isWeekStart(value string) bool {
+	day, err := time.Parse(time.DateOnly, value)
+	return err == nil && day.Weekday() == time.Monday
 }
 
 func (s *Store) QueueProfileExtraction(ctx context.Context, userID int64, consentVersion int64, sessionID, messageID, message string) error {
@@ -68,7 +96,11 @@ func (s *Store) ProfileExtractionActive(ctx context.Context, job ProfileExtracti
 	return active, err
 }
 
-func (s *Store) FinishProfileExtraction(ctx context.Context, job ProfileExtractionJob, items []ExtractedPreference) error {
+// FinishProfileExtraction stores the reviewable candidates and clarifications
+// of one finished job. A candidate is only stored when it actually changes the
+// current profile, and it keeps the value before the change for review.
+func (s *Store) FinishProfileExtraction(ctx context.Context, job ProfileExtractionJob, items []ExtractedPreference,
+	clarifications []ExtractedClarification) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -90,25 +122,93 @@ func (s *Store) FinishProfileExtraction(ctx context.Context, job ProfileExtracti
 		return err
 	}
 	for _, item := range items {
+		if item.Scope == ScopeWeek {
+			// A one-week override is independent of the long-term field, so a
+			// newer weekly_hours edit neither blocks nor invalidates it.
+			item.WeekStart = beijingWeekStart(time.Now())
+			if err := saveWeekCandidate(ctx, tx, job, item, profile, now); err != nil {
+				return err
+			}
+			continue
+		}
 		if profile.FieldMeta[item.Field].Version > job.BaseProfileVersion {
 			continue
 		}
-		updated := profile.ProfilePreferences
-		if !updated.applyCandidate(item.Field, item.Value, true) ||
-			reflect.DeepEqual(updated.fieldValue(item.Field), profile.ProfilePreferences.fieldValue(item.Field)) {
+		previous := profile.ProfilePreferences.fieldValue(item.Field)
+		updated, ok := profile.ProfilePreferences.applyOp(item.Field, item.Op, item.Delta)
+		if !ok || reflect.DeepEqual(updated.fieldValue(item.Field), previous) {
 			continue
 		}
 		value, err := json.Marshal(updated.fieldValue(item.Field))
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO profile_candidates (id, job_id, field, value_json, created_at)
-			VALUES (?, ?, ?, ?, ?) ON CONFLICT (job_id, field) DO NOTHING`,
-			rand.Text(), job.ID, item.Field, string(value), now); err != nil {
+		if err := saveCandidate(ctx, tx, job, item, value, previous, nil, now); err != nil {
+			return err
+		}
+	}
+	for _, clarification := range clarifications {
+		fields, err := json.Marshal(clarification.Fields)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO profile_clarifications (id, job_id, question, fields, created_at)
+			VALUES (?, ?, ?, ?, ?) ON CONFLICT (job_id, question) DO NOTHING`,
+			rand.Text(), job.ID, clarification.Question, string(fields), now); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+// saveWeekCandidate stores a one-week hours override. It compares against the
+// hours already recorded for that week, never against the long-term profile.
+func saveWeekCandidate(ctx context.Context, tx *sql.Tx, job ProfileExtractionJob, item ExtractedPreference,
+	profile Profile, now int64) error {
+	if item.Field != "weeklyHours" || item.Op != OpSet || !isWeekStart(item.WeekStart) {
+		return nil
+	}
+	var hours float64
+	if json.Unmarshal(item.Delta, &hours) != nil || hours < 0 || hours > 60 {
+		return nil
+	}
+	var current sql.NullFloat64
+	err := tx.QueryRowContext(ctx, `SELECT hours FROM profile_week_hours WHERE user_id = ? AND week_start = ?`,
+		job.UserID, item.WeekStart).Scan(&current)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	var previous any
+	if current.Valid {
+		previous = current.Float64
+	} else if profile.WeeklyHours != nil {
+		previous = *profile.WeeklyHours
+	}
+	if previous != nil && previous == hours {
+		return nil
+	}
+	return saveCandidate(ctx, tx, job, item, item.Delta, previous, &item.WeekStart, now)
+}
+
+func saveCandidate(ctx context.Context, tx *sql.Tx, job ProfileExtractionJob, item ExtractedPreference,
+	value json.RawMessage, previous any, weekStart *string, now int64) error {
+	previousJSON, err := json.Marshal(previous)
+	if err != nil {
+		return err
+	}
+	op := item.Op
+	if op == "" {
+		op = OpSet
+	}
+	scope := item.Scope
+	if scope == "" {
+		scope = ScopeProfile
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO profile_candidates
+		(id, job_id, field, op, scope, value_json, delta_json, previous_json, week_start, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (job_id, field, scope) DO NOTHING`,
+		rand.Text(), job.ID, item.Field, op, scope, string(value), string(item.Delta), string(previousJSON), weekStart, now)
+	return err
 }
 
 func (s *Store) FailProfileExtraction(ctx context.Context, job ProfileExtractionJob, retry bool, now time.Time) error {

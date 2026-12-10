@@ -40,8 +40,8 @@ func TestProfileExtractionRecoversExpiredLease(t *testing.T) {
 	if err != nil || regained.ID != first.ID || regained.Attempt != 2 {
 		t.Fatalf("expired lease was not recovered: %+v, %v", regained, err)
 	}
-	oldResult := []ExtractedPreference{{Field: "weeklyHours", Value: json.RawMessage(`10`)}}
-	if err := db.FinishProfileExtraction(ctx, first, oldResult); err != nil {
+	oldResult := []ExtractedPreference{{Field: "weeklyHours", Op: OpSet, Scope: ScopeProfile, Delta: json.RawMessage(`10`)}}
+	if err := db.FinishProfileExtraction(ctx, first, oldResult, nil); err != nil {
 		t.Fatal(err)
 	}
 	if stale, err := db.ProfileCandidates(ctx, user.ID); err != nil || len(stale) != 0 {

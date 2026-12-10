@@ -41,14 +41,16 @@ func readPlan(ctx context.Context, db queryer, userID int64, editionID string) (
 	var updatedAt int64
 	err := db.QueryRowContext(ctx, `SELECT catalog.payload, catalog.version, old.payload,
 			COALESCE(p.tasks, '[]'), COALESCE(p.updated_at, unixepoch(v.imported_at) * 1000),
-			json_extract(profile.preferences_json, '$.weekly_hours')
+			COALESCE((SELECT hours FROM profile_week_hours week WHERE week.user_id = ? AND week.week_start = ?),
+				json_extract(profile.preferences_json, '$.weekly_hours'))
 		FROM current_competition_editions catalog
 		JOIN competition_edition_versions v ON v.edition_id = catalog.edition_id AND v.version = catalog.version
 		LEFT JOIN competition_plans p ON p.edition_id = catalog.edition_id AND p.user_id = ?
 		LEFT JOIN competition_edition_versions old ON old.edition_id = p.edition_id AND old.version = p.acknowledged_version
 		LEFT JOIN student_profiles profile ON profile.user_id = ?
 		WHERE catalog.edition_id = ? AND catalog.publication_status IN ('published', 'cancelled')`,
-		userID, userID, editionID).Scan(&current, &plan.version, &baseline, &tasks, &updatedAt, &plan.WeeklyHours)
+		userID, beijingWeekStart(time.Now()), userID, userID, editionID).
+		Scan(&current, &plan.version, &baseline, &tasks, &updatedAt, &plan.WeeklyHours)
 	if err != nil {
 		return plan, err
 	}

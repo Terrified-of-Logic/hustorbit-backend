@@ -59,13 +59,13 @@ func TestWorkspaceGapsAcrossAccounts(t *testing.T) {
 	call(t, handler, "PUT", "/api/v1/plans/"+edition.ID+"/tasks", fmt.Sprintf(`{"tasks":[{"id":"todo","title":"准备材料","dueDate":%q,"done":false}]}`, now.Format(time.DateOnly)), alice, 200)
 	path = "/api/v1/home"
 	first := call(t, handler, "GET", path, "", alice, 200)
-	for _, want := range []string{"favorite_deadline_soon", "task_due", "学院推免规则列明", "earned"} {
+	for _, want := range []string{"favorite_deadline_soon", "task_due", "本院推免细则列明", "earned"} {
 		if !strings.Contains(first.Body.String(), want) {
 			t.Fatalf("missing %s from home: %s", want, first.Body)
 		}
 	}
 	call(t, handler, "POST", "/api/v1/recommendations/competition:"+edition.ID+"/hide", "", alice, 204)
-	if res := call(t, handler, "GET", path, "", alice, 200); strings.Contains(res.Body.String(), "学院推免规则列明") {
+	if res := call(t, handler, "GET", path, "", alice, 200); strings.Contains(res.Body.String(), "本院推免细则列明") {
 		t.Fatalf("hidden card still shown")
 	}
 	query := url.Values{"college": {pilotCollege}, "major": {"应用物理学"}, "cohort": {"2027"}}

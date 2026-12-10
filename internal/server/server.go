@@ -80,6 +80,7 @@ func New(cfg config.Config, logger *slog.Logger, database *store.Store) (*Server
 	account.GET("/profile/candidates", api.requireBearer, api.listProfileCandidates)
 	account.POST("/profile/candidates/:id/accept", api.requireBearer, api.acceptProfileCandidate)
 	account.DELETE("/profile/candidates/:id", api.requireBearer, api.rejectProfileCandidate)
+	account.DELETE("/profile/clarifications/:id", api.requireBearer, api.dismissProfileClarification)
 	account.GET("/competitions", api.requireBearer, api.listCompetitions)
 	account.GET("/competitions/leads", api.requireBearer, api.myCompetitionLeads)
 	account.POST("/competitions/leads", api.requireBearer, api.submitCompetitionLead)

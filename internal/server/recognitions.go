@@ -17,6 +17,9 @@ import (
 type recognitionScope struct {
 	college, major string
 	cohort         int
+	// profile is the stored profile, kept so ranking can read the preference
+	// fields the recognition scope itself does not use.
+	profile store.Profile
 }
 
 type recognitionItem struct {
@@ -37,6 +40,7 @@ func (a *api) recognitionScope(c *gin.Context) (recognitionScope, bool) {
 		a.fail(c, err)
 		return scope, false
 	}
+	scope.profile = profile
 	if scope.college == "" {
 		scope.college = profile.Department
 	}
@@ -50,7 +54,7 @@ func (a *api) recognitionScope(c *gin.Context) (recognitionScope, bool) {
 }
 
 func scopeOfProfile(profile store.Profile) recognitionScope {
-	scope := recognitionScope{college: profile.Department, major: profile.Major}
+	scope := recognitionScope{college: profile.Department, major: profile.Major, profile: profile}
 	if profile.TargetRecommendationYear != nil {
 		scope.cohort = *profile.TargetRecommendationYear
 	}

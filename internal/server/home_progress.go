@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"math"
+
+	"hustorbit-backend/internal/textmatch"
 )
 
 type homeProgress struct {
@@ -46,7 +48,7 @@ func (a *api) homeProgress(ctx context.Context, userID int64) (*homeProgress, er
 				continue
 			}
 			known[course.Code] = true
-			name := normalizedCourseName(course.Name)
+			name := textmatch.Normalize(course.Name)
 			if previous, ok := names[name]; ok && previous != course.Code {
 				ambiguous[name] = true
 			}
@@ -64,8 +66,8 @@ func (a *api) homeProgress(ctx context.Context, userID int64) (*homeProgress, er
 		if known[code] {
 			return code
 		}
-		if code == "" && !ambiguous[normalizedCourseName(name)] {
-			if matched := names[normalizedCourseName(name)]; matched != "" {
+		if code == "" && !ambiguous[textmatch.Normalize(name)] {
+			if matched := names[textmatch.Normalize(name)]; matched != "" {
 				return matched
 			}
 		}

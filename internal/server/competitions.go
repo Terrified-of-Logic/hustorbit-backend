@@ -21,7 +21,13 @@ var editionYearPattern = regexp.MustCompile(`(?:19|20)[0-9]{2}`)
 var cursorIDPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 type competitionItem struct {
-	Recognized           bool     `json:"recognized,omitempty"`
+	Recognized bool `json:"recognized,omitempty"`
+	// Eligible, Fit, Reason and Unknowns come from the shared ranking and are
+	// only present when personalization is on.
+	Eligible             *bool    `json:"eligible,omitempty"`
+	Fit                  *int     `json:"fit,omitempty"`
+	Reason               string   `json:"reason,omitempty"`
+	Unknowns             []string `json:"unknowns,omitempty"`
 	Status               string   `json:"status"`
 	EntryURL             string   `json:"entryUrl,omitempty"`
 	ID                   string   `json:"id"`
@@ -77,25 +83,30 @@ func (a *api) listCompetitions(c *gin.Context) {
 		after = string(decoded)
 	}
 
-	editions, err := a.store.Competitions(c.Request.Context())
+	ctx := c.Request.Context()
+	editions, err := a.store.Competitions(ctx)
 	if err != nil {
 		a.fail(c, err)
 		return
 	}
-	slices.SortFunc(editions, func(left, right store.PublishedCompetition) int {
-		return strings.Compare(left.ID, right.ID)
-	})
 	now := time.Now()
+	scored, err := a.newRanking(ctx, currentUser(c).ID, scope.profile, scope, now)
+	if err != nil {
+		a.fail(c, err)
+		return
+	}
 	keyword := strings.ToLower(strings.TrimSpace(c.Query("q")))
-	direction, grade := c.Query("direction"), c.Query("grade")
+	direction, gradeFilter := c.Query("direction"), c.Query("grade")
 	level, team, recognition := c.Query("level"), c.Query("teamMode"), c.Query("recognition")
-	var nextCursor *string
-	var lastID string
-	count := 0
+
+	type entry struct {
+		item  competitionItem
+		group int
+		fit   int
+		date  string
+	}
+	entries := []entry{}
 	for _, edition := range editions {
-		if edition.ID <= after || !matchesCompetitionKeyword(edition.Edition, keyword) {
-			continue
-		}
 		item, visible := toCompetitionItem(edition.Edition, now)
 		rules := []recognitionItem{}
 		if scope.college != "" && scope.cohort != 0 {
@@ -105,22 +116,64 @@ func (a *api) listCompetitions(c *gin.Context) {
 		if !visible || (level != "" && item.Level != level) ||
 			(team != "" && (!item.TeamModeKnown || item.TeamMode != team)) ||
 			(direction != "" && !slices.Contains(item.Direction, direction)) ||
-			(grade != "" && !slices.Contains(item.EligibleGrades, grade)) ||
-			!matchesRecognition(rules, recognition) {
+			(gradeFilter != "" && !slices.Contains(item.EligibleGrades, gradeFilter)) ||
+			!matchesCompetitionKeyword(edition.Edition, keyword) || !matchesRecognition(rules, recognition) {
 			continue
 		}
 		group := competitionGroupIndex(edition.Edition, now)
 		if status != "" && status != groups[group].Status {
 			continue
 		}
-		if count == competitionPageSize {
-			cursor := base64.RawURLEncoding.EncodeToString([]byte(lastID))
-			nextCursor = &cursor
-			break
+		fit := 0
+		if scored.personalized {
+			ranked := scored.apply(edition.Edition, &item, now)
+			fit = ranked.Fit
+			if !ranked.Eligible {
+				// Ineligible competitions stay visible for comparison, after the ones the student can enter.
+				fit = -1
+			}
 		}
-		groups[group].Items = append(groups[group].Items, item)
-		lastID = edition.ID
-		count++
+		date := "9999"
+		if item.RegistrationEnd != nil {
+			date = *item.RegistrationEnd
+		}
+		entries = append(entries, entry{item: item, group: group, fit: fit, date: date})
+	}
+	slices.SortStableFunc(entries, func(left, right entry) int {
+		if left.group != right.group {
+			return left.group - right.group
+		}
+		if left.fit != right.fit {
+			return right.fit - left.fit
+		}
+		if byDate := strings.Compare(left.date, right.date); byDate != 0 && scored.personalized {
+			return byDate
+		}
+		return strings.Compare(left.item.ID, right.item.ID)
+	})
+
+	start := 0
+	if after != "" {
+		start = -1
+		for i, candidate := range entries {
+			if candidate.item.ID == after {
+				start = i + 1
+				break
+			}
+		}
+		if start < 0 {
+			validationError(c, "cursor", "分页游标已失效，请重新加载")
+			return
+		}
+	}
+	var nextCursor *string
+	end := min(start+competitionPageSize, len(entries))
+	for _, candidate := range entries[start:end] {
+		groups[candidate.group].Items = append(groups[candidate.group].Items, candidate.item)
+	}
+	if end < len(entries) {
+		cursor := base64.RawURLEncoding.EncodeToString([]byte(entries[end-1].item.ID))
+		nextCursor = &cursor
 	}
 	c.JSON(http.StatusOK, gin.H{"asOf": now.In(beijing).Format(time.DateOnly), "groups": groups, "nextCursor": nextCursor})
 }
@@ -247,8 +300,9 @@ type competitionResult struct {
 }
 
 func (a *api) getCompetition(c *gin.Context) {
+	ctx := c.Request.Context()
 	id := c.Param("id")
-	family, err := a.store.CompetitionFamily(c.Request.Context(), id)
+	family, err := a.store.CompetitionFamily(ctx, id)
 	if err != nil {
 		a.fail(c, err)
 		return
@@ -257,18 +311,26 @@ func (a *api) getCompetition(c *gin.Context) {
 		if record.ID != id {
 			continue
 		}
-		item, visible := toCompetitionItem(record.Edition, time.Now())
-		if visible {
-			c.JSON(http.StatusOK, struct {
-				competitionItem
-				Description string              `json:"description"`
-				Eligibility string              `json:"eligibility"`
-				Nodes       []competitionNode   `json:"nodes"`
-				Sources     []competitionSource `json:"sources"`
-				Results     []competitionResult `json:"results"`
-			}{item, record.Description, record.Eligibility, competitionNodes(record.Edition), competitionSources(record.Edition), competitionResults(family)})
+		now := time.Now()
+		item, visible := toCompetitionItem(record.Edition, now)
+		if !visible {
+			break
+		}
+		scored, err := a.rankingFor(c, now)
+		if err != nil {
+			a.fail(c, err)
 			return
 		}
+		scored.apply(record.Edition, &item, now)
+		c.JSON(http.StatusOK, struct {
+			competitionItem
+			Description string              `json:"description"`
+			Eligibility string              `json:"eligibility"`
+			Nodes       []competitionNode   `json:"nodes"`
+			Sources     []competitionSource `json:"sources"`
+			Results     []competitionResult `json:"results"`
+		}{item, record.Description, record.Eligibility, competitionNodes(record.Edition), competitionSources(record.Edition), competitionResults(family)})
+		return
 	}
 	respondError(c, http.StatusNotFound, "NOT_FOUND", "赛事不存在")
 }

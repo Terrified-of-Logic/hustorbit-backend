@@ -185,10 +185,14 @@ func (a *api) aiProfile(ctx context.Context, userID int64) (agent.ToolResult, er
 	if value == nil {
 		return agent.ToolResult{Status: "not_found"}, nil
 	}
+	hours, err := a.store.EffectiveWeeklyHours(ctx, userID, time.Now())
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
 	return agent.ToolResult{Data: map[string]any{
 		"college": value.College, "major": value.Major, "enrollmentYear": value.EnrollmentYear,
 		"targetCohort": value.TargetCohort, "grade": value.Grade, "interests": value.Interests,
-		"target": value.Target, "weeklyHours": value.WeeklyHours,
+		"target": value.Target, "weeklyHours": hours,
 	}}, nil
 }
 

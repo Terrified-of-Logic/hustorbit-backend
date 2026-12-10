@@ -50,7 +50,7 @@ func (a *api) processExtraction(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	fields, err := a.agent.ExtractProfile(ctx, job.ID, job.Message, func(ctx context.Context) error {
+	fields, clarifications, err := a.agent.ExtractProfile(ctx, job.ID, job.Message, func(ctx context.Context) error {
 		active, err := a.store.ProfileExtractionActive(ctx, job)
 		if err == nil && !active {
 			return errExtractionCanceled
@@ -68,9 +68,13 @@ func (a *api) processExtraction(ctx context.Context) (bool, error) {
 	}
 	items := make([]store.ExtractedPreference, 0, len(fields))
 	for _, field := range fields {
-		items = append(items, store.ExtractedPreference{Field: field.Field, Value: field.Value})
+		items = append(items, store.ExtractedPreference{Field: field.Field, Op: field.Op, Scope: field.Scope, Delta: field.Value})
 	}
-	return true, a.store.FinishProfileExtraction(ctx, job, items)
+	questions := make([]store.ExtractedClarification, 0, len(clarifications))
+	for _, clarification := range clarifications {
+		questions = append(questions, store.ExtractedClarification{Question: clarification.Question, Fields: clarification.Fields})
+	}
+	return true, a.store.FinishProfileExtraction(ctx, job, items, questions)
 }
 
 func (a *api) deleteAIChat(c *gin.Context) {
@@ -87,7 +91,8 @@ func (a *api) deleteAIChat(c *gin.Context) {
 }
 
 func (a *api) listProfileCandidates(c *gin.Context) {
-	items, err := a.store.ProfileCandidates(c.Request.Context(), currentUser(c).ID)
+	ctx, userID := c.Request.Context(), currentUser(c).ID
+	items, err := a.store.ProfileCandidates(ctx, userID)
 	if err != nil {
 		a.fail(c, err)
 		return
@@ -95,7 +100,28 @@ func (a *api) listProfileCandidates(c *gin.Context) {
 	for i := range items {
 		items[i].CreatedAt = items[i].CreatedAt.In(beijing)
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items})
+	clarifications, err := a.store.ProfileClarifications(ctx, userID)
+	if err != nil {
+		a.fail(c, err)
+		return
+	}
+	for i := range clarifications {
+		clarifications[i].CreatedAt = clarifications[i].CreatedAt.In(beijing)
+	}
+	hours, err := a.store.EffectiveWeeklyHours(ctx, userID, time.Now())
+	if err != nil {
+		a.fail(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items, "clarifications": clarifications, "weeklyHours": hours})
+}
+
+func (a *api) dismissProfileClarification(c *gin.Context) {
+	err := a.store.DismissProfileClarification(c.Request.Context(), currentUser(c).ID, c.Param("id"))
+	if a.academicError(c, err, "澄清问题不存在") {
+		return
+	}
+	c.Status(http.StatusNoContent)
 }
 
 func (a *api) acceptProfileCandidate(c *gin.Context) {
