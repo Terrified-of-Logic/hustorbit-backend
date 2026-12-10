@@ -39,10 +39,16 @@ func (e Edition) Registration(now time.Time) (RegistrationStatus, time.Time) {
 		return Cancelled, time.Time{}
 	}
 	window, ok := e.EntryWindow(now, "")
-	if !ok {
-		return Unannounced, time.Time{}
+	if ok {
+		status, deadline := window.registration(now)
+		if status != Unannounced {
+			return status, deadline
+		}
 	}
-	return window.registration(now)
+	if end, _ := boundary(e.EventEnd, true); !end.IsZero() && !now.Before(end) {
+		return Closed, time.Time{}
+	}
+	return Unannounced, time.Time{}
 }
 
 // EntryWindow returns the best entry path for a visitor. Advancement windows

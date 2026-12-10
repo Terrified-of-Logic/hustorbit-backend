@@ -132,3 +132,10 @@ func (s *Store) CreditCurriculum(ctx context.Context, userID int64) (*academic.C
 	}
 	return &item, err
 }
+
+func (s *Store) ClearCourseCredit(ctx context.Context, binding BingyanBinding, courseID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM course_credit_confirmations WHERE user_id=? AND course_id=?
+		AND EXISTS(SELECT 1 FROM bingyan_bindings WHERE user_id=? AND generation=? AND status='connected')`,
+		binding.UserID, courseID, binding.UserID, binding.Generation)
+	return err
+}

@@ -24,6 +24,7 @@ type User struct {
 	Username  string    `json:"username"`
 	Key       string    `json:"-"`
 	CreatedAt time.Time `json:"-"`
+	Role      string    `json:"-"`
 }
 
 func ValidateCredentials(nickname, password string) error {
@@ -46,7 +47,7 @@ func (s *Store) CreateUser(ctx context.Context, nickname, password string) (User
 	}
 	user, err := scanUser(s.db.QueryRowContext(ctx, `INSERT INTO users (username, password_hash, account_key, created_at)
 		VALUES (?, ?, ?, unixepoch()) ON CONFLICT (username COLLATE NOCASE) DO NOTHING
-		RETURNING id, username, account_key, created_at`, strings.TrimSpace(nickname), hash, "acc_"+rand.Text()))
+		RETURNING id, username, account_key, created_at, role`, strings.TrimSpace(nickname), hash, "acc_"+rand.Text()))
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrUsernameInUse
 	}
@@ -63,9 +64,9 @@ func (s *Store) Authenticate(ctx context.Context, username, password string) (Us
 	var hash []byte
 	var createdAt int64
 	var legacy bool
-	err := s.db.QueryRowContext(ctx, `SELECT id, username, account_key, created_at, password_hash, legacy_credentials
+	err := s.db.QueryRowContext(ctx, `SELECT id, username, account_key, created_at, password_hash, legacy_credentials, role
 		FROM users WHERE username = ? COLLATE NOCASE`, username).
-		Scan(&user.ID, &user.Username, &user.Key, &createdAt, &hash, &legacy)
+		Scan(&user.ID, &user.Username, &user.Key, &createdAt, &hash, &legacy, &user.Role)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Run the same bcrypt work for missing and existing accounts.
 		hash = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
@@ -85,12 +86,12 @@ func (s *Store) Authenticate(ctx context.Context, username, password string) (Us
 }
 
 func (s *Store) UserByKey(ctx context.Context, key string) (User, error) {
-	return scanUser(s.db.QueryRowContext(ctx, `SELECT id, username, account_key, created_at
+	return scanUser(s.db.QueryRowContext(ctx, `SELECT id, username, account_key, created_at, role
 		FROM users WHERE account_key = ?`, key))
 }
 
 func (s *Store) SessionUser(ctx context.Context, hash []byte, now time.Time) (User, error) {
-	return scanUser(s.db.QueryRowContext(ctx, `SELECT users.id, users.username, users.account_key, users.created_at FROM sessions
+	return scanUser(s.db.QueryRowContext(ctx, `SELECT users.id, users.username, users.account_key, users.created_at, users.role FROM sessions
 		JOIN users ON sessions.user_id = users.id
 		WHERE sessions.token_hash = ? AND sessions.expires_at > ?`, hash, now.Unix()))
 }
@@ -98,7 +99,7 @@ func (s *Store) SessionUser(ctx context.Context, hash []byte, now time.Time) (Us
 func scanUser(row *sql.Row) (User, error) {
 	var user User
 	var createdAt int64
-	err := row.Scan(&user.ID, &user.Username, &user.Key, &createdAt)
+	err := row.Scan(&user.ID, &user.Username, &user.Key, &createdAt, &user.Role)
 	user.CreatedAt = time.Unix(createdAt, 0)
 	return user, err
 }
@@ -106,4 +107,29 @@ func scanUser(row *sql.Row) (User, error) {
 func (s *Store) DeleteSession(ctx context.Context, hash []byte) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM sessions WHERE token_hash = ?", hash)
 	return err
+}
+
+func (s *Store) SetRole(ctx context.Context, nickname, role string) error {
+	return requireAffected(s.db.ExecContext(ctx, "UPDATE users SET role = ? WHERE username = ? COLLATE NOCASE", role, nickname))
+}
+
+func (s *Store) TokenRevoked(ctx context.Context, hash []byte) (bool, error) {
+	var revoked bool
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM revoked_tokens WHERE token_hash = ? AND expires_at > unixepoch())", hash).Scan(&revoked)
+	return revoked, err
+}
+
+func (s *Store) RevokeToken(ctx context.Context, userID int64, hash []byte, expires int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM revoked_tokens WHERE expires_at <= unixepoch()"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO revoked_tokens (user_id,token_hash,expires_at) VALUES (?,?,?)", userID, hash, expires); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

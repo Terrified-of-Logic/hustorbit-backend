@@ -63,7 +63,7 @@ func (a *api) getMe(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"account":         accountOf(user),
-		"roles":           []string{"student"},
+		"roles":           accountRoles(user.Role),
 		"profile":         profile,
 		"binding":         presentBinding(binding),
 		"consent":         settings.Consent,
@@ -266,4 +266,15 @@ func (a *api) setPersonalization(c *gin.Context) {
 		return
 	}
 	c.Status(http.StatusNoContent)
+}
+
+func accountRoles(role string) []string {
+	switch role {
+	case "operator":
+		return []string{"student", "operator"}
+	case "admin":
+		return []string{"student", "operator", "admin"}
+	default:
+		return []string{"student"}
+	}
 }

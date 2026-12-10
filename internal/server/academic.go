@@ -113,48 +113,37 @@ func (a *api) listGrades(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"items": items})
 }
 
+type gradeRequest struct {
+	CourseID   string   `json:"courseId"`
+	Name       string   `json:"name"`
+	Term       string   `json:"term"`
+	Score      *float64 `json:"score"`
+	Credits    *float64 `json:"credits"`
+	CourseCode string   `json:"courseCode"`
+	Retake     bool     `json:"retake"`
+	Category   string   `json:"category"`
+	Instructor string   `json:"instructor"`
+	GradeLabel string   `json:"gradeLabel"`
+	GradedOn   string   `json:"gradedOn"`
+}
+
 func (a *api) saveGrade(c *gin.Context) {
-	var input struct {
-		CourseID   string   `json:"courseId"`
-		Name       string   `json:"name"`
-		Term       string   `json:"term"`
-		Score      *float64 `json:"score"`
-		Credits    *float64 `json:"credits"`
-		CourseCode string   `json:"courseCode"`
-		Retake     bool     `json:"retake"`
-		Category   string   `json:"category"`
-	}
+	var input gradeRequest
 	if !readJSON(c, &input) {
 		return
 	}
-	name, term := strings.TrimSpace(input.Name), strings.TrimSpace(input.Term)
-	fields := gin.H{}
-	if name == "" || utf8.RuneCountInString(name) > 50 {
-		fields["name"] = "课程名须为 1–50 个字符"
+	scale, err := a.gradeScale(c)
+	if err != nil {
+		a.fail(c, err)
+		return
 	}
-	if term == "" {
-		fields["term"] = "请填写学期"
-	}
-	if input.Score == nil || *input.Score < 0 || *input.Score > 100 {
-		fields["score"] = "请输入 0–100 的百分制成绩"
-	}
-	if input.Credits == nil || *input.Credits < 0.5 || *input.Credits > 10 {
-		fields["credits"] = "请输入 0.5–10 的学分"
-	}
-	switch input.Category {
-	case "", "必修", "限选", "任选", "实践":
-	default:
-		fields["category"] = "请选择有效课程类别"
-	}
+	grade, fields := validateGrade(input, scale)
 	if len(fields) != 0 {
 		writeError(c, http.StatusBadRequest, "VALIDATION_FAILED", "成绩字段不合法", gin.H{"fields": fields})
 		return
 	}
 	id := c.Param("id")
-	item, err := a.store.SaveGrade(c.Request.Context(), currentUser(c).ID, id, academic.GradeInput{
-		Name: name, Term: term, Score: *input.Score, Credits: *input.Credits, Retake: input.Retake, Category: input.Category,
-		CourseID: strings.TrimSpace(input.CourseID), CourseCode: strings.TrimSpace(input.CourseCode),
-	})
+	item, err := a.store.SaveGrade(c.Request.Context(), currentUser(c).ID, id, grade)
 	if a.academicError(c, err, "成绩记录不存在") {
 		return
 	}
@@ -165,6 +154,75 @@ func (a *api) saveGrade(c *gin.Context) {
 	}
 	c.JSON(status, item)
 }
+
+func (a *api) gradeScale(c *gin.Context) (map[string]float64, error) {
+	ctx := c.Request.Context()
+	profile, err := a.store.Profile(ctx, currentUser(c).ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	scope := scopeOfProfile(profile)
+	if scope.cohort == 0 {
+		return nil, nil
+	}
+	policies, err := a.store.Policies(ctx, scope.college, scope.cohort)
+	if err != nil {
+		return nil, err
+	}
+	for _, policy := range policies {
+		if policy.Status == "published" {
+			return policy.GradeScaleValues, nil
+		}
+	}
+	return nil, nil
+}
+
+func validateGrade(input gradeRequest, scale map[string]float64) (academic.GradeInput, gin.H) {
+	fields := gin.H{}
+	name, term := strings.TrimSpace(input.Name), strings.TrimSpace(input.Term)
+	gradeLabel := strings.TrimSpace(input.GradeLabel)
+	if !validText(name, 50) {
+		fields["name"] = "课程名须为 1–50 个字符"
+	}
+	if !validText(term, 30) {
+		fields["term"] = "请填写学期"
+	}
+	var score, credits float64
+	switch {
+	case gradeLabel != "":
+		value, ok := scale[gradeLabel]
+		if !ok {
+			fields["gradeLabel"] = "当前适用口径没有该等级的换算值，请输入百分制分数"
+		}
+		score = value
+	case input.Score == nil || !validScore(*input.Score):
+		fields["score"] = "请输入 0–100 的百分制成绩"
+	default:
+		score = *input.Score
+	}
+	if input.Credits == nil || !validCredits(*input.Credits) {
+		fields["credits"] = "请输入 0.5–10 的学分"
+	} else {
+		credits = *input.Credits
+	}
+	if !validCategory(input.Category, true) {
+		fields["category"] = "请选择有效课程类别"
+	}
+	if utf8.RuneCountInString(input.Instructor) > 80 {
+		fields["instructor"] = "教师名最多 80 字符"
+	}
+	if input.GradedOn != "" && !validDateOnly(input.GradedOn) {
+		fields["gradedOn"] = "请选择有效出分日期"
+	}
+	return academic.GradeInput{Name: name, Term: term, Score: score, Credits: credits, Retake: input.Retake, Category: input.Category,
+		CourseID: strings.TrimSpace(input.CourseID), CourseCode: strings.TrimSpace(input.CourseCode), Instructor: strings.TrimSpace(input.Instructor),
+		GradeLabel: gradeLabel, GradedOn: input.GradedOn}, fields
+}
+
+func validScore(value float64) bool { return value >= 0 && value <= 100 }
 
 func (a *api) deleteGrade(c *gin.Context) {
 	err := a.store.DeleteGrade(c.Request.Context(), currentUser(c).ID, c.Param("id"))

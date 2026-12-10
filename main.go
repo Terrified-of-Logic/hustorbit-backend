@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -31,8 +32,8 @@ func main() {
 func run(logger *slog.Logger) error {
 	args := os.Args[1:]
 	if len(args) != 0 && args[0] != "import-competitions" && args[0] != "import-academic" &&
-		(len(args) != 2 || args[0] != "create-user") {
-		return errors.New("usage: hustorbit-backend [create-user <nickname> | import-competitions [flags] <directory> | import-academic [flags] <file>]")
+		(len(args) != 2 || args[0] != "create-user") && (len(args) != 3 || args[0] != "set-role") {
+		return errors.New("usage: hustorbit-backend [create-user <nickname> | set-role <nickname> <student|operator|admin> | import-competitions [flags] <directory> | import-academic [flags] <file>]")
 	}
 	cfg, err := config.Load()
 	if err != nil {
@@ -57,6 +58,14 @@ func run(logger *slog.Logger) error {
 	}
 	defer database.Close()
 
+	if len(args) == 3 && args[0] == "set-role" {
+		switch args[2] {
+		case "student", "operator", "admin":
+			return database.SetRole(ctx, args[1], args[2])
+		default:
+			return errors.New("role must be student, operator, or admin")
+		}
+	}
 	if len(args) != 0 {
 		return createUser(ctx, database, args[1])
 	}
@@ -69,15 +78,10 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 	workerCtx, cancelWorker := context.WithCancel(ctx)
-	workerDone := make(chan struct{})
-	go func() {
-		defer close(workerDone)
-		srv.RunProfileExtraction(workerCtx)
-	}()
-	defer func() {
-		cancelWorker()
-		<-workerDone
-	}()
+	var workers sync.WaitGroup
+	workers.Go(func() { srv.RunProfileExtraction(workerCtx) })
+	workers.Go(func() { srv.RunNotifications(workerCtx) })
+	defer func() { cancelWorker(); workers.Wait() }()
 
 	// Buffered so the goroutine never blocks if run returns early.
 	errCh := make(chan error, 1)

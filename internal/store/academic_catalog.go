@@ -19,6 +19,13 @@ func (s *Store) ImportAcademic(ctx context.Context, bundle academic.Bundle) erro
 	}
 	defer tx.Rollback()
 
+	if err := writeAcademicBundle(ctx, tx, bundle); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func writeAcademicBundle(ctx context.Context, tx *sql.Tx, bundle academic.Bundle) error {
 	for _, item := range bundle.Curricula {
 		payload, err := json.Marshal(item)
 		if err != nil {
@@ -51,7 +58,7 @@ func (s *Store) ImportAcademic(ctx context.Context, bundle academic.Bundle) erro
 			return fmt.Errorf("import policy %q: %w", item.ID, err)
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 type CurriculumChoice struct {
@@ -165,6 +172,33 @@ func (s *Store) PublicCurricula(ctx context.Context, college string) ([]academic
 			return nil, err
 		}
 		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+type CollegeDirectoryEntry struct {
+	Name   string   `json:"name"`
+	Majors []string `json:"majors"`
+}
+
+func (s *Store) CollegeDirectory(ctx context.Context) ([]CollegeDirectoryEntry, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT college,major FROM academic_curricula
+		WHERE status='published' ORDER BY college,major`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CollegeDirectoryEntry{}
+	for rows.Next() {
+		var college, major string
+		if err := rows.Scan(&college, &major); err != nil {
+			return nil, err
+		}
+		if len(items) == 0 || items[len(items)-1].Name != college {
+			items = append(items, CollegeDirectoryEntry{Name: college})
+		}
+		last := &items[len(items)-1]
+		last.Majors = append(last.Majors, major)
 	}
 	return items, rows.Err()
 }

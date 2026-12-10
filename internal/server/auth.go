@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -98,7 +99,7 @@ func (a *api) login(c *gin.Context) {
 func (a *api) respondWithToken(c *gin.Context, status int, user store.User) {
 	now := time.Now()
 	claims := jwt.RegisteredClaims{
-		Subject: user.Key, Issuer: tokenIssuer, IssuedAt: jwt.NewNumericDate(now),
+		ID: rand.Text(), Subject: user.Key, Issuer: tokenIssuer, IssuedAt: jwt.NewNumericDate(now),
 		ExpiresAt: jwt.NewNumericDate(now.Add(sessionTTL)),
 	}
 	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(a.signingKey)
@@ -109,22 +110,44 @@ func (a *api) respondWithToken(c *gin.Context, status int, user store.User) {
 	c.JSON(status, gin.H{"token": token, "account": accountOf(user)})
 }
 
-func (a *api) requireBearer(c *gin.Context) {
+func bearerToken(c *gin.Context) string {
 	parts := strings.Fields(c.GetHeader("Authorization"))
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+	if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+		return parts[1]
+	}
+	return ""
+}
+
+func (a *api) parseBearer(raw string) (jwt.RegisteredClaims, error) {
+	var claims jwt.RegisteredClaims
+	_, err := jwt.ParseWithClaims(raw, &claims, func(*jwt.Token) (any, error) { return a.signingKey, nil },
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired(), jwt.WithIssuer(tokenIssuer))
+	return claims, err
+}
+
+func (a *api) requireBearer(c *gin.Context) {
+	raw := bearerToken(c)
+	if raw == "" {
 		respondError(c, http.StatusUnauthorized, "AUTH_REQUIRED", "请先登录")
 		return
 	}
-	var claims jwt.RegisteredClaims
-	_, err := jwt.ParseWithClaims(parts[1], &claims, func(*jwt.Token) (any, error) {
-		return a.signingKey, nil
-	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired(), jwt.WithIssuer(tokenIssuer))
+	claims, err := a.parseBearer(raw)
 	if errors.Is(err, jwt.ErrTokenExpired) {
 		respondError(c, http.StatusUnauthorized, "AUTH_TOKEN_EXPIRED", "登录已过期，请重新登录")
 		return
 	}
 	if err != nil || claims.Subject == "" {
 		respondError(c, http.StatusUnauthorized, "AUTH_REQUIRED", "登录凭据无效，请重新登录")
+		return
+	}
+	hash := sha256.Sum256([]byte(raw))
+	revoked, err := a.store.TokenRevoked(c.Request.Context(), hash[:])
+	if err != nil {
+		a.fail(c, err)
+		return
+	}
+	if revoked {
+		respondError(c, http.StatusUnauthorized, "AUTH_REQUIRED", "请重新登录")
 		return
 	}
 	user, err := a.store.UserByKey(c.Request.Context(), claims.Subject)
@@ -164,6 +187,23 @@ func (a *api) legacyMe(c *gin.Context) {
 }
 
 func (a *api) logout(c *gin.Context) {
+	if raw := bearerToken(c); raw != "" {
+		if claims, err := a.parseBearer(raw); err == nil {
+			user, err := a.store.UserByKey(c.Request.Context(), claims.Subject)
+			switch {
+			case errors.Is(err, sql.ErrNoRows):
+			case err != nil:
+				a.fail(c, err)
+				return
+			default:
+				hash := sha256.Sum256([]byte(raw))
+				if err := a.store.RevokeToken(c.Request.Context(), user.ID, hash[:], claims.ExpiresAt.Unix()); err != nil {
+					a.fail(c, err)
+					return
+				}
+			}
+		}
+	}
 	if hash := cookieHash(c.Request); hash != nil {
 		if err := a.store.DeleteSession(c.Request.Context(), hash); err != nil {
 			a.fail(c, err)

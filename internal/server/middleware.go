@@ -60,11 +60,15 @@ func writeError(c *gin.Context, status int, code, message string, details gin.H)
 }
 
 func readJSON[T any](c *gin.Context, dst *T) bool {
+	return readJSONLimit(c, dst, 16<<10)
+}
+
+func readJSONLimit[T any](c *gin.Context, dst *T, limit int64) bool {
 	if c.ContentType() != "application/json" {
 		validationError(c, "body", "请求须使用 application/json")
 		return false
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10))
+	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, limit))
 	decoder.DisallowUnknownFields()
 	var object *T
 	err := decoder.Decode(&object)
@@ -78,7 +82,7 @@ func readJSON[T any](c *gin.Context, dst *T) bool {
 	}
 	var limitError *http.MaxBytesError
 	if errors.As(err, &limitError) {
-		validationError(c, "body", "请求体超过 16 KiB")
+		validationError(c, "body", "请求体超过大小限制")
 		return false
 	}
 	validationError(c, "body", "请提交一个符合契约的 JSON 对象")

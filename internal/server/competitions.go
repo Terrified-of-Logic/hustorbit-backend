@@ -21,6 +21,7 @@ var editionYearPattern = regexp.MustCompile(`(?:19|20)[0-9]{2}`)
 var cursorIDPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 type competitionItem struct {
+	Recognized           bool     `json:"recognized,omitempty"`
 	Status               string   `json:"status"`
 	EntryURL             string   `json:"entryUrl,omitempty"`
 	ID                   string   `json:"id"`
@@ -51,6 +52,10 @@ type competitionGroup struct {
 }
 
 func (a *api) listCompetitions(c *gin.Context) {
+	scope, ok := a.recognitionScope(c)
+	if !ok {
+		return
+	}
 	groups := []competitionGroup{
 		{Status: "open", Label: "报名中", Items: []competitionItem{}},
 		{Status: "upcoming", Label: "本学期即将开始", Items: []competitionItem{}},
@@ -92,11 +97,16 @@ func (a *api) listCompetitions(c *gin.Context) {
 			continue
 		}
 		item, visible := toCompetitionItem(edition.Edition, now)
+		rules := []recognitionItem{}
+		if scope.college != "" && scope.cohort != 0 {
+			rules = recognitionItems(edition.Edition, scope, false)
+		}
+		item.Recognized = listedRecognition(rules)
 		if !visible || (level != "" && item.Level != level) ||
 			(team != "" && (!item.TeamModeKnown || item.TeamMode != team)) ||
 			(direction != "" && !slices.Contains(item.Direction, direction)) ||
 			(grade != "" && !slices.Contains(item.EligibleGrades, grade)) ||
-			!matchesRecognition(edition.Edition, recognition, c.Query("college"), c.Query("cohort")) {
+			!matchesRecognition(rules, recognition) {
 			continue
 		}
 		group := competitionGroupIndex(edition.Edition, now)
@@ -141,7 +151,7 @@ func matchesCompetitionKeyword(edition competition.Edition, query string) bool {
 }
 
 func toCompetitionItem(edition competition.Edition, now time.Time) (competitionItem, bool) {
-	level := map[string]string{"national": "国家级", "provincial": "省级", "campus": "校级"}[edition.Level]
+	level := map[string]string{"international": "国际级", "national": "国家级", "provincial": "省级", "campus": "校级"}[edition.Level]
 	year := editionYear(edition)
 	if level == "" || year == 0 {
 		return competitionItem{}, false

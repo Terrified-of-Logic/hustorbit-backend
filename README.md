@@ -201,3 +201,15 @@ install -m 600 config/ai.example.json config/ai.local.json
 | `GET /api/v1/profile/candidates` | 返回 `{"items":[...]}`，候选包含 `id`、`field`、`value`、`source`、`createdAt`、`sourceMessageId` 和 `baseProfileVersion`。兴趣和想提升的课程展示合并已有列表后的候选值。 |
 | `POST /api/v1/profile/candidates/:id/accept` | 确认单项候选并返回正式画像。字段在入队后已改动时返回 `409 PROFILE_CANDIDATE_CONFLICT`，尚未填写基础画像时返回 `409 PROFILE_REQUIRED`。确认后的字段在 `meta` 中标为 `source: ai`。 |
 | `DELETE /api/v1/profile/candidates/:id` | 拒绝待确认候选，返回 `204`。 |
+
+### 运营后台与学生工作区
+
+新版前端在 `/app/admin` 提供赛事、培养方案、推免口径、线索和更新预览。角色保存在当前 SQLite 中，默认注册为学生。使用与服务一致的数据库，为已经注册的运营账号授权。
+
+```bash
+DATABASE_PATH=/path/to/hustorbit.db go run . set-role <昵称> operator
+```
+
+管理员使用 `admin` 并可执行内容回滚。内容发布时核对草稿版本，批量更新预览后生成草稿。运行中的服务继续用相同的数据库和已有密钥。公开内容维护流程在数据仓库 `data/UPDATE.md`。
+
+`/home` 聚合比赛、资料、待办、热点和学分进度。学生账号的日程、手动课程、难度、推演、通知偏好和队伍存入同一个 SQLite 数据库。关闭冰岩连接后仍可手动使用课程。普通 AI 对话仅在页面会话中显示，后端另行管理经授权的画像提取任务与候选。

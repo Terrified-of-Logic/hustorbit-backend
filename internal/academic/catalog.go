@@ -214,6 +214,11 @@ func (p Policy) validate() error {
 	if p.TermCutoff != "" && !validDate(p.TermCutoff) {
 		return fmt.Errorf("termCutoff must be a calendar date")
 	}
+	for label, score := range p.GradeScaleValues {
+		if strings.TrimSpace(label) != label || label == "" || !validCredits(score) || score > 100 {
+			return fmt.Errorf("invalid grade scale value %q", label)
+		}
+	}
 	for _, category := range p.IncludedCategories {
 		switch category {
 		case "必修", "限选", "任选", "实践":

@@ -146,10 +146,10 @@ func readEdition(path string) (Edition, error) {
 	if err := decoder.Decode(&extra); err != io.EOF {
 		return edition, fmt.Errorf("expected exactly one JSON object")
 	}
-	return edition, edition.validate()
+	return edition, edition.Validate()
 }
 
-func (e Edition) validate() error {
+func (e Edition) Validate() error {
 	switch {
 	case e.SchemaVersion != 1:
 		return fmt.Errorf("unsupported schema_version %d", e.SchemaVersion)

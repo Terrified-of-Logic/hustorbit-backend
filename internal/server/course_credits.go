@@ -295,3 +295,15 @@ func (a *api) courseCreditInputs(c *gin.Context, binding store.BingyanBinding, r
 	}
 	return data, &creditCandidate{Value: *detail.Credit, Source: "catalog", Basis: "冰岩课程详情提供的参考学分"}, nil
 }
+
+func (a *api) resetCourseCredit(c *gin.Context) {
+	binding, refs, ok := a.courseAccess(c)
+	if !ok {
+		return
+	}
+	if err := a.store.ClearCourseCredit(c.Request.Context(), binding, refs[0].ID); err != nil {
+		a.bingyanError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}

@@ -147,19 +147,20 @@ type Substitution struct {
 }
 
 type Policy struct {
-	ID                 string   `json:"id"`
-	College            string   `json:"college,omitempty"`
-	Cohort             int      `json:"cohort,omitempty"`
-	Status             string   `json:"status"`
-	IncludedCategories []string `json:"includedCategories"`
-	Retake             string   `json:"retake,omitempty"`
-	GradeScale         string   `json:"gradeScale,omitempty"`
-	TermCutoff         string   `json:"termCutoff,omitempty"`
-	Precision          int      `json:"precision"`
-	Clauses            []Clause `json:"clauses"`
-	VerifiedAt         string   `json:"verifiedAt,omitempty"`
-	FirstAcademicYears int      `json:"firstAcademicYears,omitempty"`
-	Notes              []string `json:"notes,omitempty"`
+	ID                 string             `json:"id"`
+	College            string             `json:"college,omitempty"`
+	Cohort             int                `json:"cohort,omitempty"`
+	Status             string             `json:"status"`
+	IncludedCategories []string           `json:"includedCategories"`
+	Retake             string             `json:"retake,omitempty"`
+	GradeScale         string             `json:"gradeScale,omitempty"`
+	GradeScaleValues   map[string]float64 `json:"gradeScaleValues,omitempty"`
+	TermCutoff         string             `json:"termCutoff,omitempty"`
+	Precision          int                `json:"precision"`
+	Clauses            []Clause           `json:"clauses"`
+	VerifiedAt         string             `json:"verifiedAt,omitempty"`
+	FirstAcademicYears int                `json:"firstAcademicYears,omitempty"`
+	Notes              []string           `json:"notes,omitempty"`
 }
 
 type Clause struct {
@@ -177,6 +178,9 @@ type Bundle struct {
 }
 
 type GradeInput struct {
+	Instructor string  `json:"instructor,omitempty"`
+	GradeLabel string  `json:"gradeLabel,omitempty"`
+	GradedOn   string  `json:"gradedOn,omitempty"`
 	CourseID   string  `json:"courseId,omitempty"`
 	Name       string  `json:"name"`
 	Term       string  `json:"term"`

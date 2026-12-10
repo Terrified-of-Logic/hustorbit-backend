@@ -79,3 +79,12 @@ func (a *api) publicContent(c *gin.Context, value any) {
 	}
 	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
 }
+
+func (a *api) collegeDirectory(c *gin.Context) {
+	items, err := a.store.CollegeDirectory(c.Request.Context())
+	if err != nil {
+		a.fail(c, err)
+		return
+	}
+	a.publicContent(c, items)
+}

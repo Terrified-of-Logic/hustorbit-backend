@@ -5,12 +5,13 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"strconv"
+	"strings"
 	"time"
 
 	"hustorbit-backend/internal/academic"
 )
 
-const gradeColumns = "id, course_id, name, term, score, credits, course_code, retake, source, confirmed_at, category"
+const gradeColumns = "id, course_id, name, term, score, credits, course_code, retake, source, confirmed_at, category, instructor, grade_label, graded_on"
 
 func (s *Store) Grades(ctx context.Context, userID int64) ([]academic.GradeRecord, error) {
 	return listGrades(ctx, s.db, userID)
@@ -56,9 +57,7 @@ func (s *Store) SaveGrade(ctx context.Context, userID int64, id string, input ac
 		if previous.GradeInput == input {
 			return previous, nil
 		}
-		row = tx.QueryRowContext(ctx, `UPDATE academic_grades SET course_id = ?, name = ?, term = ?, score = ?,
-			credits = ?, course_code = ?, retake = ?, confirmed_at = ?, category = ? WHERE user_id = ? AND id = ? RETURNING `+gradeColumns,
-			input.CourseID, input.Name, input.Term, input.Score, input.Credits, input.CourseCode, input.Retake, now, input.Category, userID, id)
+		row = updateGrade(ctx, tx, userID, id, input, previous.Source, now)
 	}
 	saved, err := scanGrade(row)
 	if err != nil {
@@ -72,6 +71,15 @@ func (s *Store) SaveGrade(ctx context.Context, userID int64, id string, input ac
 			return academic.GradeRecord{}, err
 		}
 	}
+	if id == "" && strings.HasPrefix(input.CourseID, "manual-") {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM manual_courses WHERE user_id=? AND id=?", userID, input.CourseID); err != nil {
+			return academic.GradeRecord{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE OR IGNORE curriculum_memberships SET course_id=? WHERE user_id=? AND course_id=?`,
+			saved.ID, userID, input.CourseID); err != nil {
+			return academic.GradeRecord{}, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return academic.GradeRecord{}, err
 	}
@@ -80,10 +88,17 @@ func (s *Store) SaveGrade(ctx context.Context, userID int64, id string, input ac
 
 func insertGrade(ctx context.Context, tx *sql.Tx, userID int64, input academic.GradeInput, source string, now int64) *sql.Row {
 	return tx.QueryRowContext(ctx, `INSERT INTO academic_grades
-		(user_id, id, course_id, name, term, score, credits, course_code, retake, source, confirmed_at, category)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING `+gradeColumns,
+		(user_id, id, course_id, name, term, score, credits, course_code, retake, source, confirmed_at, category, instructor, grade_label, graded_on)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING `+gradeColumns,
 		userID, "gr_"+rand.Text(), input.CourseID, input.Name, input.Term, input.Score,
-		input.Credits, input.CourseCode, input.Retake, source, now, input.Category)
+		input.Credits, input.CourseCode, input.Retake, source, now, input.Category, input.Instructor, input.GradeLabel, input.GradedOn)
+}
+
+func updateGrade(ctx context.Context, tx *sql.Tx, userID int64, id string, input academic.GradeInput, source string, now int64) *sql.Row {
+	return tx.QueryRowContext(ctx, `UPDATE academic_grades SET course_id=?,name=?,term=?,score=?,credits=?,course_code=?,retake=?,source=?,
+		confirmed_at=?,category=?,instructor=?,grade_label=?,graded_on=? WHERE user_id=? AND id=? RETURNING `+gradeColumns,
+		input.CourseID, input.Name, input.Term, input.Score, input.Credits, input.CourseCode, input.Retake, source, now, input.Category,
+		input.Instructor, input.GradeLabel, input.GradedOn, userID, id)
 }
 
 func (s *Store) DeleteGrade(ctx context.Context, userID int64, id string) error {
@@ -107,7 +122,7 @@ func scanGrade(row interface{ Scan(...any) error }) (academic.GradeRecord, error
 	var item academic.GradeRecord
 	var confirmedAt int64
 	err := row.Scan(&item.ID, &item.CourseID, &item.Name, &item.Term, &item.Score,
-		&item.Credits, &item.CourseCode, &item.Retake, &item.Source, &confirmedAt, &item.Category)
+		&item.Credits, &item.CourseCode, &item.Retake, &item.Source, &confirmedAt, &item.Category, &item.Instructor, &item.GradeLabel, &item.GradedOn)
 	item.ConfirmedAt = time.UnixMilli(confirmedAt)
 	return item, err
 }
@@ -119,7 +134,8 @@ func markGradeScenarios(ctx context.Context, tx *sql.Tx, userID int64, grade aca
 	_, err := tx.ExecContext(ctx, `UPDATE academic_scenarios AS s SET stale = 1
 		WHERE s.user_id = :user AND s.stale = 0 AND (
 			EXISTS (SELECT 1 FROM json_each(s.course_ids) c
-				WHERE (:course_id <> '' AND c.value = :course_id) OR (:course_code <> '' AND c.value = :course_code))
+				WHERE (:course_id <> '' AND c.value IN (:course_id, :course_id || ':' || :term, :course_id || ':' || :term || ':in_progress'))
+					OR (:course_code <> '' AND c.value = :course_code))
 			OR NOT EXISTS (
 				SELECT 1 FROM academic_policies p
 				JOIN student_profiles profile ON profile.user_id = s.user_id
@@ -128,7 +144,7 @@ func markGradeScenarios(ctx context.Context, tx *sql.Tx, userID int64, grade aca
 					AND :year > 0 AND (:year < profile.entry_year OR :year >= profile.entry_year + p.first_academic_years)
 			)
 		)`, sql.Named("user", userID), sql.Named("course_id", grade.CourseID),
-		sql.Named("course_code", grade.CourseCode), sql.Named("year", academicTermYear(grade.Term)))
+		sql.Named("course_code", grade.CourseCode), sql.Named("term", grade.Term), sql.Named("year", academicTermYear(grade.Term)))
 	return err
 }
 
