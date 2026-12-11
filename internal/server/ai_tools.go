@@ -200,6 +200,10 @@ func (a *api) aiRecognition(ctx context.Context, args recognitionQuery) (agent.T
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
+	scope.policy, err = a.store.ApplicablePolicy(ctx, scope.college, scope.cohort)
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
 	rules := recognitionItems(record.Edition, scope, true)
 	result := agent.ToolResult{Status: "unverified", Data: rules}
 	for _, rule := range rules {

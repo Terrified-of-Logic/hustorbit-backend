@@ -211,6 +211,27 @@ func (p Policy) validate() error {
 	if p.Status == "published" && (len(p.Clauses) == 0 || !validDate(p.VerifiedAt)) {
 		return fmt.Errorf("a published policy requires verified source clauses")
 	}
+	if p.ReferenceThrough != 0 && (p.ReferenceThrough <= p.Cohort || p.ReferenceThrough > 9999) {
+		return fmt.Errorf("referenceThrough must follow the official cohort")
+	}
+	for _, moduleID := range p.IncludedModuleIDs {
+		if !textValues(moduleID) {
+			return fmt.Errorf("includedModuleIds cannot contain blank IDs")
+		}
+	}
+	if p.RewardSource != nil && !p.RewardSource.valid() {
+		return fmt.Errorf("reward source requires a link and a page or section")
+	}
+	if len(p.RewardRules) != 0 && p.RewardSource == nil {
+		return fmt.Errorf("reward rules need an official source")
+	}
+	seen := make(map[string]bool)
+	for _, rule := range p.RewardRules {
+		if !textValues(rule.Code, rule.Name, rule.Summary) || seen[rule.Code] {
+			return fmt.Errorf("reward rules require a unique code, name and summary")
+		}
+		seen[rule.Code] = true
+	}
 	if p.TermCutoff != "" && !validDate(p.TermCutoff) {
 		return fmt.Errorf("termCutoff must be a calendar date")
 	}
@@ -227,11 +248,15 @@ func (p Policy) validate() error {
 		}
 	}
 	for _, clause := range p.Clauses {
-		if !textValues(clause.SourceID) || !webURL(clause.SourceURL) || (clause.Page < 1 && !textValues(clause.Section)) {
+		if !clause.valid() {
 			return fmt.Errorf("each clause requires a link and a page or section")
 		}
 	}
 	return nil
+}
+
+func (clause Clause) valid() bool {
+	return textValues(clause.SourceID) && webURL(clause.SourceURL) && (clause.Page >= 1 || textValues(clause.Section))
 }
 
 func textValues(values ...string) bool {

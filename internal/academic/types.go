@@ -146,18 +146,30 @@ type Substitution struct {
 	SourcePageRefs json.RawMessage `json:"sourcePageRefs,omitempty"`
 }
 
+type RewardRule struct {
+	Code          string `json:"code"`
+	Name          string `json:"name"`
+	Summary       string `json:"summary"`
+	CompetitionID string `json:"competitionId,omitempty"`
+}
+
 type Policy struct {
 	ID                 string             `json:"id"`
 	College            string             `json:"college,omitempty"`
 	Cohort             int                `json:"cohort,omitempty"`
+	ReferenceThrough   int                `json:"referenceThrough,omitempty"`
 	Status             string             `json:"status"`
 	IncludedCategories []string           `json:"includedCategories"`
+	IncludedModuleIDs  []string           `json:"includedModuleIds,omitempty"`
 	Retake             string             `json:"retake,omitempty"`
 	GradeScale         string             `json:"gradeScale,omitempty"`
 	GradeScaleValues   map[string]float64 `json:"gradeScaleValues,omitempty"`
 	TermCutoff         string             `json:"termCutoff,omitempty"`
 	Precision          int                `json:"precision"`
 	Clauses            []Clause           `json:"clauses"`
+	RewardSource       *Clause            `json:"rewardSource,omitempty"`
+	RewardNotes        []string           `json:"rewardNotes,omitempty"`
+	RewardRules        []RewardRule       `json:"rewardRules,omitempty"`
 	VerifiedAt         string             `json:"verifiedAt,omitempty"`
 	FirstAcademicYears int                `json:"firstAcademicYears,omitempty"`
 	Notes              []string           `json:"notes,omitempty"`

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"hustorbit-backend/internal/academic"
@@ -140,6 +141,30 @@ func (s *Store) Policies(ctx context.Context, college string, cohort int) ([]aca
 		items = append(items, item)
 	}
 	return items, rows.Err()
+}
+
+// ApplicablePolicy prefers the requested year's published policy. An earlier
+// policy is eligible only during the reference period recorded with its source.
+func (s *Store) ApplicablePolicy(ctx context.Context, college string, cohort int) (*academic.Policy, error) {
+	if college == "" || cohort == 0 {
+		return nil, nil
+	}
+	var data []byte
+	err := s.db.QueryRowContext(ctx, `SELECT payload FROM academic_policies
+		WHERE college = ? AND status = 'published' AND
+			(cohort = ? OR (cohort < ? AND json_extract(payload, '$.referenceThrough') >= ?))
+		ORDER BY cohort DESC, id LIMIT 1`, college, cohort, cohort, cohort).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var policy academic.Policy
+	if err := json.Unmarshal(data, &policy); err != nil {
+		return nil, err
+	}
+	return &policy, nil
 }
 
 func (s *Store) GeneralPolicy(ctx context.Context) (academic.Policy, error) {

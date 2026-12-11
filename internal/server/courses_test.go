@@ -8,7 +8,99 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"hustorbit-backend/internal/academic"
+	"hustorbit-backend/internal/store"
 )
+
+func TestCreditResolutionAcrossApplicablePlans(t *testing.T) {
+	plan := func(code string, credit float64) academic.Curriculum {
+		return academic.Curriculum{Modules: []academic.Module{{Courses: []academic.Course{{
+			Code: code, Name: "大学体育（三）", Credits: credit,
+		}}}}}
+	}
+	ref := []store.CourseRef{{ID: "test-course", Name: "大学体育（三）"}}
+	for _, test := range []struct {
+		name, status string
+		plans        []academic.Curriculum
+	}{
+		{"same course and credits", "confirmed", []academic.Curriculum{plan("PHE0023", 0.4), plan("PHE0023", 0.4)}},
+		{"different course codes", "candidate", []academic.Curriculum{plan("PHE0023", 0.4), plan("PHE0043", 0.4)}},
+		{"different credits", "candidate", []academic.Curriculum{plan("PHE0023", 0.4), plan("PHE0023", 1.2)}},
+		{"one plan does not list the course", "candidate", []academic.Curriculum{plan("PHE0023", 0.4), {}}},
+		{"no sources", "missing", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			data := creditContext{curricula: test.plans}
+			result := data.resolve(ref, nil)
+			if result.info.Status != test.status || result.candidates == nil {
+				t.Fatalf("expected %s and a candidate list, got %+v", test.status, result)
+			}
+			if test.status == "confirmed" && (result.info.Value == nil || *result.info.Value != 0.4) {
+				t.Fatalf("expected 0.4 credits, got %+v", result.info)
+			}
+		})
+	}
+}
+
+func TestTrainingCourseEvaluationUsesCatalogNames(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/me":
+			mockJSON(w, 200, `{"nickname":"课程源"}`)
+		case "/v1/schedule/terms":
+			mockJSON(w, 200, `{"terms":[{"id":"20261","name":"秋季","start_date":"2026-09-01","end_date":"2027-01-18","weeks":18,"current":true}]}`)
+		case "/v1/schedule/terms/20261":
+			mockJSON(w, 200, `{"id":"20261","name":"秋季","start_date":"2026-09-01","end_date":"2027-01-18","weeks":18,"current":true,
+				"courses":[{"name":"[工训]\n电子工艺基础","custom":false,"lessons":[{"weekday":1,"weeks":[1],"start_period":1,"end_period":2,"teacher":"高老师；陈老师"}]},
+				{"name":"未录评价课程","custom":false,"lessons":[]}],"events":[]}`)
+		case "/v1/me/courses/completed":
+			mockJSON(w, 200, `{"items":[]}`)
+		case "/v1/courses/search":
+			if r.URL.Query().Get("keyword") == "电子工艺基础" {
+				mockJSON(w, 200, `{"items":[{"name":"电子工艺基础","teacher":"陈老师"},{"name":"电子工艺基础实践","teacher":"高老师"}],"has_more":false}`)
+			} else {
+				mockJSON(w, 200, `{"items":[],"has_more":false}`)
+			}
+		case "/v1/courses/detail":
+			values := r.URL.Query()
+			if values.Get("name") == "电子工艺基础" && values.Get("teacher") == "陈老师" {
+				mockJSON(w, 200, `{"name":"电子工艺基础","teacher":"陈老师","reviews":[{"id":"r1","rating":"很赞","content":"课程评价","time":"2026-12-10T00:00:00Z"}]}`)
+			} else if values.Get("name") == "电子工艺基础" {
+				mockJSON(w, 400, `{"error":{"code":"validation_error"}}`)
+			} else {
+				mockJSON(w, 404, `{"error":{"code":"not_found"}}`)
+			}
+		default:
+			t.Errorf("unexpected upstream call: %s", r.URL.Path)
+			mockJSON(w, 500, `{}`)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	db, handler := openBingyanServer(t, filepath.Join(t.TempDir(), "training-course.db"), upstream.URL)
+	importTestAcademic(t, db)
+	user := registerBingyanUser(t, handler, "工训评价测试")
+	call(t, handler, "POST", "/api/v1/bingyan/connect", `{"apiKey":"`+aliceKey+`"}`, user.Token, 200)
+	feed := bodyAs[coursesResponse](t, call(t, handler, "GET", "/api/v1/courses", "", user.Token, 200))
+	for _, tc := range []struct {
+		index   int
+		reviews int
+	}{{0, 1}, {1, 0}} {
+		data := bodyAs[struct{ Reviews []evaluationReview }](t,
+			call(t, handler, "GET", "/api/v1/courses/"+feed.Schedule[tc.index].ID+"/evaluation", "", user.Token, 200))
+		if data.Reviews == nil || len(data.Reviews) != tc.reviews {
+			t.Fatalf("course %s: %+v", feed.Schedule[tc.index].Name, data)
+		}
+	}
+	grade := bodyAs[struct{ Credits float64 }](t, call(t, handler, "POST", "/api/v1/grades",
+		`{"name":"体育","term":"20261","score":90,"credits":0.4}`, user.Token, 201))
+	if grade.Credits != 0.4 {
+		t.Fatalf("fractional plan credits were lost: %+v", grade)
+	}
+	call(t, handler, "POST", "/api/v1/courses/manual",
+		`{"id":"manual-large","name":"临床研究","term":"20261","credits":44,"category":"实践"}`, user.Token, 200)
+
+}
 
 func TestCoursesResourcesAndCreditConfirmation(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

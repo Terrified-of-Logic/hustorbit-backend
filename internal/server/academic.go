@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -72,6 +73,16 @@ func (a *api) listPolicies(c *gin.Context) {
 	if err != nil {
 		a.fail(c, err)
 		return
+	}
+	if !slices.ContainsFunc(items, func(policy academic.Policy) bool { return policy.Status == "published" }) {
+		policy, err := a.store.ApplicablePolicy(c.Request.Context(), college, cohort)
+		if err != nil {
+			a.fail(c, err)
+			return
+		}
+		if policy != nil {
+			items = append(items, *policy)
+		}
 	}
 	if len(items) == 0 && college != "" && cohort != 0 {
 		items = append(items, academic.Policy{
@@ -172,16 +183,11 @@ func (a *api) gradeScale(c *gin.Context) (map[string]float64, error) {
 	if scope.cohort == 0 {
 		return nil, nil
 	}
-	policies, err := a.store.Policies(ctx, scope.college, scope.cohort)
-	if err != nil {
+	policy, err := a.store.ApplicablePolicy(ctx, scope.college, scope.cohort)
+	if err != nil || policy == nil {
 		return nil, err
 	}
-	for _, policy := range policies {
-		if policy.Status == "published" {
-			return policy.GradeScaleValues, nil
-		}
-	}
-	return nil, nil
+	return policy.GradeScaleValues, nil
 }
 
 func validateGrade(input gradeRequest, scale map[string]float64) (academic.GradeInput, gin.H) {
@@ -208,7 +214,7 @@ func validateGrade(input gradeRequest, scale map[string]float64) (academic.Grade
 		score = *input.Score
 	}
 	if input.Credits == nil || !validCredits(*input.Credits) {
-		fields["credits"] = "请输入 0.5–10 的学分"
+		fields["credits"] = "学分须大于 0 且不超过 60"
 	} else {
 		credits = *input.Credits
 	}

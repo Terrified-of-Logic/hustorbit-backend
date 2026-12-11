@@ -25,6 +25,7 @@ type creditCandidate struct {
 	Source    string  `json:"source"`
 	Basis     string  `json:"basis"`
 	Ambiguity string  `json:"ambiguity,omitempty"`
+	courseKey string
 }
 
 type creditResolution struct {
@@ -34,7 +35,7 @@ type creditResolution struct {
 
 type creditContext struct {
 	grades        []academic.GradeRecord
-	curriculum    *academic.Curriculum
+	curricula     []academic.Curriculum
 	confirmations map[string]store.CreditConfirmation
 	courses       []store.CourseRef
 }
@@ -45,7 +46,7 @@ func (a *api) loadCreditContext(ctx context.Context, binding store.BingyanBindin
 	if data.grades, err = a.store.Grades(ctx, binding.UserID); err != nil {
 		return data, err
 	}
-	if data.curriculum, err = a.store.CreditCurriculum(ctx, binding.UserID); err != nil {
+	if data.curricula, err = a.store.CreditCurricula(ctx, binding.UserID); err != nil {
 		return data, err
 	}
 	if data.confirmations, err = a.store.CourseCreditConfirmations(ctx, binding.UserID); err != nil {
@@ -59,7 +60,9 @@ func (data creditContext) resolve(refs []store.CourseRef, fromCatalog *creditCan
 	ref := refs[0]
 	gradeCandidates, codes := data.gradeCandidates(refs)
 	curriculumCandidates := data.curriculumCandidates(ref, codes)
-	candidates := append(gradeCandidates, curriculumCandidates...)
+	candidates := make([]creditCandidate, 0, len(gradeCandidates)+len(curriculumCandidates)+2)
+	candidates = append(candidates, gradeCandidates...)
+	candidates = append(candidates, curriculumCandidates...)
 	confirmed, manuallyConfirmed := data.confirmations[ref.ID]
 	if manuallyConfirmed && !hasCreditCandidate(candidates, confirmed) {
 		candidates = append(candidates, creditCandidate{Value: confirmed.Value, Source: confirmed.Source, Basis: "学生已确认的学分"})
@@ -69,12 +72,12 @@ func (data creditContext) resolve(refs []store.CourseRef, fromCatalog *creditCan
 	}
 	result := creditResolution{info: creditInfo{Status: "missing"}, candidates: candidates}
 	switch {
+	case len(curriculumCandidates) == 1 && curriculumCandidates[0].Ambiguity == "":
+		result.info = confirmedCredit(curriculumCandidates[0].Value, "curriculum")
 	case len(gradeCandidates) == 1 && gradeCandidates[0].Ambiguity == "":
 		result.info = confirmedCredit(gradeCandidates[0].Value, "transcript")
 	case manuallyConfirmed:
 		result.info = confirmedCredit(confirmed.Value, confirmed.Source)
-	case len(gradeCandidates) == 0 && len(curriculumCandidates) == 1 && curriculumCandidates[0].Ambiguity == "":
-		result.info = confirmedCredit(curriculumCandidates[0].Value, "curriculum")
 	case len(candidates) != 0:
 		first := candidates[0]
 		result.info = creditInfo{Value: &first.Value, Source: first.Source, Status: "candidate"}
@@ -137,24 +140,63 @@ func (data creditContext) gradeCandidates(refs []store.CourseRef) ([]creditCandi
 }
 
 func (data creditContext) curriculumCandidates(ref store.CourseRef, codes map[string]bool) []creditCandidate {
-	if data.curriculum == nil {
+	if len(data.curricula) == 0 {
 		return nil
 	}
+	if len(data.curricula) == 1 {
+		return data.planCreditCandidates(ref, codes, data.curricula[0])
+	}
+
+	var candidates []creditCandidate
+	var common creditCandidate
+	agree := true
+	for index, plan := range data.curricula {
+		matches := data.planCreditCandidates(ref, codes, plan)
+		if len(matches) != 1 || matches[0].Ambiguity != "" {
+			agree = false
+		} else if index == 0 {
+			common = matches[0]
+		} else if matches[0].courseKey != common.courseKey || matches[0].Value != common.Value {
+			agree = false
+		}
+		candidates = append(candidates, matches...)
+	}
+	if agree {
+		common.Basis = "适用的各班型对该课程的学分一致"
+		return []creditCandidate{common}
+	}
+	for i := range candidates {
+		if candidates[i].Ambiguity == "" {
+			candidates[i].Ambiguity = "请选择适用的培养方案或核对学分"
+		}
+	}
+	return candidates
+}
+
+func (data creditContext) planCreditCandidates(ref store.CourseRef, codes map[string]bool, plan academic.Curriculum) []creditCandidate {
 	var exact, names []creditCandidate
 	seen := make(map[string]bool)
 	name := textmatch.Normalize(ref.Name)
-	for _, module := range data.curriculum.Modules {
+	for _, module := range plan.Modules {
 		for _, course := range module.Courses {
 			key := course.CourseKey
 			if key == "" {
 				key = course.Code
 			}
-			if course.CrossListed || seen[key] || !validCredits(course.Credits) {
+			if course.CrossListed || seen[key] || course.Credits <= 0 {
 				continue
 			}
 			seen[key] = true
-			candidate := creditCandidate{Value: course.Credits, Source: "curriculum",
-				Basis: data.curriculum.Version + "培养方案：" + course.Name + "（" + course.Code + "）"}
+			identity := course.Code
+			if identity == "" {
+				identity = key
+			}
+			basis := plan.Version
+			if plan.Direction != "" {
+				basis += " · " + plan.Direction
+			}
+			candidate := creditCandidate{Value: course.Credits, Source: "curriculum", courseKey: identity,
+				Basis: basis + "培养方案：" + course.Name + "（" + course.Code + "）"}
 			if codes[course.Code] {
 				exact = append(exact, candidate)
 			} else if name == textmatch.Normalize(course.Name) {
@@ -192,7 +234,7 @@ func confirmedCredit(value float64, source string) creditInfo {
 	return creditInfo{Value: &value, Source: source, Status: "confirmed"}
 }
 
-func validCredits(value float64) bool { return value >= 0.5 && value <= 10 }
+func validCredits(value float64) bool { return value > 0 && value <= 60 }
 
 func (a *api) courseAccess(c *gin.Context) (store.BingyanBinding, []store.CourseRef, bool) {
 	ctx := c.Request.Context()
@@ -237,8 +279,8 @@ func (a *api) confirmCourseCredits(c *gin.Context) {
 	if !readJSON(c, &input) {
 		return
 	}
-	if input.Value == nil || !validCredits(*input.Value) {
-		validationError(c, "value", "学分须在 0.5–10 之间")
+	if input.Value == nil || *input.Value < 0.5 || *input.Value > 10 {
+		validationError(c, "value", "学分须为 0.5–10")
 		return
 	}
 	switch input.Source {

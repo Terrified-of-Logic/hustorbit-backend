@@ -60,8 +60,8 @@ func (a *api) saveManualCourse(c *gin.Context) {
 		validationError(c, "name", "课程名须为 1–50 个字符")
 	case !termPattern.MatchString(item.Term):
 		validationError(c, "term", "请输入五位学期，例如 20261")
-	case item.Credits < 0.5 || item.Credits > 10:
-		validationError(c, "credits", "学分须为 0.5–10")
+	case !validCredits(item.Credits):
+		validationError(c, "credits", "学分须大于 0 且不超过 60")
 	case !validCategory(item.Category, false):
 		validationError(c, "category", "请选择课程类别")
 	case utf8.RuneCountInString(item.CourseCode) > 50:

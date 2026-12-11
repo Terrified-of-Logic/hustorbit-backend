@@ -38,6 +38,12 @@ func (a *api) newRanking(ctx context.Context, userID int64, profile store.Profil
 	if err != nil {
 		return ranking{}, err
 	}
+	if scope.policy == nil {
+		scope.policy, err = a.store.ApplicablePolicy(ctx, scope.college, scope.cohort)
+		if err != nil {
+			return ranking{}, err
+		}
+	}
 	return ranking{personalized: true, student: rankingStudent(profile, grade, hours), scope: scope}, nil
 }
 

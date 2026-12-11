@@ -60,6 +60,74 @@ func TestPublicCatalogCachingAndRecognitionScope(t *testing.T) {
 	}
 }
 
+func TestPolicyReferenceUsesOriginalCohortAndYieldsToOfficialPolicy(t *testing.T) {
+	db, handler := openContractServer(t, filepath.Join(t.TempDir(), "reference.db"))
+	const college = "计算机科学与技术学院"
+	source := academic.Clause{SourceID: "cs", SourceURL: "https://example.edu/cs", Section: "附件"}
+	original := academic.Policy{
+		ID: "pol-cs-2027", College: college, Cohort: 2027, ReferenceThrough: 2030, Status: "published",
+		IncludedCategories: []string{"必修"}, IncludedModuleIDs: []string{"core"},
+		VerifiedAt: "2026-12-11", Clauses: []academic.Clause{source}, RewardSource: &source,
+		RewardRules: []academic.RewardRule{{Code: "A1", Name: "比赛", Summary: "一等奖 10 分", CompetitionID: "sample"}},
+	}
+	archived := original
+	archived.ID, archived.Cohort, archived.ReferenceThrough = "pol-cs-2025", 2025, 0
+	if err := db.ImportAcademic(t.Context(), academic.Bundle{SchemaVersion: 2, Policies: []academic.Policy{original, archived}}); err != nil {
+		t.Fatal(err)
+	}
+	edition := competition.Edition{
+		ID: "sample-2026", CompetitionID: "sample", Name: "样本赛事", Label: "2026 届", Level: "national",
+		PublicationStatus: "published", VerifiedOn: "2026-12-11",
+		Sources: []competition.Source{{ID: "notice", Title: "竞赛通知", Publisher: "主办方", URL: "https://example.edu/contest"}},
+	}
+	if _, err := db.ImportCompetitions(t.Context(), []competition.Edition{edition}, ""); err != nil {
+		t.Fatal(err)
+	}
+	token := plannerToken(t, handler, "推免参考验证")
+	type response struct {
+		Policies           []academic.Policy
+		HistoricalPolicies []academic.Policy
+		Items              []recognitionItem
+	}
+	read := func(path, school, cohort string) response {
+		t.Helper()
+		params := url.Values{"college": {school}, "cohort": {cohort}}
+		return bodyAs[response](t, call(t, handler, "GET", path+"?"+params.Encode(), "", token, 200))
+	}
+	const recommendations = "/api/v1/recommendation"
+	const detail = "/api/v1/competitions/sample-2026/recognitions"
+	for _, cohort := range []string{"2027", "2028", "2029", "2030"} {
+		rules := read(recommendations, college, cohort)
+		if len(rules.Policies) != 1 || rules.Policies[0].Cohort != 2027 || len(rules.Policies[0].RewardRules) != 1 ||
+			len(rules.HistoricalPolicies) != 1 || rules.HistoricalPolicies[0].ID != archived.ID {
+			t.Fatalf("unexpected %s recommendation: %+v", cohort, rules)
+		}
+		items := read(detail, college, cohort).Items
+		if len(items) != 1 || items[0].Historical != (cohort != "2027") || items[0].Cohort != 2027 || items[0].Clause.SourceURL != source.SourceURL {
+			t.Fatalf("unexpected %s competition rewards: %+v", cohort, items)
+		}
+	}
+	if rules := read(recommendations, college, "2031"); len(rules.Policies) != 0 || len(rules.HistoricalPolicies) != 2 {
+		t.Fatalf("reference extended beyond the configured cohorts: %+v", rules)
+	}
+	if rules := read(detail, "其他学院", "2030"); len(rules.Items) != 0 {
+		t.Fatalf("policy reward leaked across colleges: %+v", rules.Items)
+	}
+	newer := original
+	newer.ID, newer.Cohort, newer.ReferenceThrough = "pol-cs-2029", 2029, 0
+	newer.RewardRules = nil
+	if err := db.ImportAcademic(t.Context(), academic.Bundle{SchemaVersion: 2, Policies: []academic.Policy{newer}}); err != nil {
+		t.Fatal(err)
+	}
+	rules := read(recommendations, college, "2029")
+	if len(rules.Policies) != 1 || rules.Policies[0].ID != newer.ID || len(rules.HistoricalPolicies) != 2 {
+		t.Fatalf("reference superseded the official same-year policy: %+v", rules)
+	}
+	if items := read(detail, college, "2029").Items; len(items) != 0 {
+		t.Fatalf("older award table overrode same-year policy: %+v", items)
+	}
+}
+
 func TestGradeCSVPreviewAndAtomicImport(t *testing.T) {
 	_, handler := openContractServer(t, filepath.Join(t.TempDir(), "csv.db"))
 	alice := plannerToken(t, handler, "成绩导入甲")

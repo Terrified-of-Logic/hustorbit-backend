@@ -107,30 +107,62 @@ func (s *Store) ConfirmCourseCredit(ctx context.Context, binding BingyanBinding,
 }
 
 func (s *Store) CreditCurriculum(ctx context.Context, userID int64) (*academic.Curriculum, error) {
-	var selected string
-	err := s.db.QueryRowContext(ctx, `SELECT curriculum_id FROM academic_curriculum_selections WHERE user_id = ?`, userID).Scan(&selected)
+	items, err := s.creditCurriculumChoices(ctx, userID)
+	if err != nil || len(items) != 1 {
+		return nil, err
+	}
+	item, err := s.Curriculum(ctx, items[0].ID)
 	if errors.Is(err, sql.ErrNoRows) {
-		var profile Profile
-		profile, err = s.Profile(ctx, userID)
+		return nil, nil
+	}
+	return &item, err
+}
+
+func (s *Store) CreditCurricula(ctx context.Context, userID int64) ([]academic.Curriculum, error) {
+	choices, err := s.creditCurriculumChoices(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]academic.Curriculum, 0, len(choices))
+	for _, choice := range choices {
+		item, err := s.Curriculum(ctx, choice.ID)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+func (s *Store) creditCurriculumChoices(ctx context.Context, userID int64) ([]CurriculumChoice, error) {
+	profile, err := s.Profile(ctx, userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Legacy accounts can explicitly select a published plan before completing their profile.
+		var selected CurriculumChoice
+		err = s.db.QueryRowContext(ctx, `SELECT c.id FROM academic_curriculum_selections s
+			JOIN academic_curricula c ON c.id = s.curriculum_id
+			WHERE s.user_id = ? AND c.status = 'published'`, userID).Scan(&selected.ID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		if err != nil {
 			return nil, err
 		}
-		options, err := s.Curricula(ctx, userID, profile.Department, profile.Major, profile.EntryYear, "")
-		if err != nil || len(options) != 1 {
-			return nil, err
-		}
-		selected = options[0].ID
-	} else if err != nil {
+		return []CurriculumChoice{selected}, nil
+	}
+	if err != nil {
 		return nil, err
 	}
-	item, err := s.Curriculum(ctx, selected)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+	items, err := s.Curricula(ctx, userID, profile.Department, profile.Major, profile.EntryYear, "")
+	if err != nil {
+		return nil, err
 	}
-	return &item, err
+	for _, item := range items {
+		if item.Selected {
+			return []CurriculumChoice{item}, nil
+		}
+	}
+	return items, nil
 }
 
 func (s *Store) ClearCourseCredit(ctx context.Context, binding BingyanBinding, courseID string) error {

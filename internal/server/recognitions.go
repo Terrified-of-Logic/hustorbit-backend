@@ -17,6 +17,7 @@ import (
 type recognitionScope struct {
 	college, major string
 	cohort         int
+	policy         *academic.Policy
 	// profile is the stored profile, kept so ranking can read the preference
 	// fields the recognition scope itself does not use.
 	profile store.Profile
@@ -49,6 +50,11 @@ func (a *api) recognitionScope(c *gin.Context) (recognitionScope, bool) {
 	}
 	if scope.cohort == 0 && profile.TargetRecommendationYear != nil {
 		scope.cohort = *profile.TargetRecommendationYear
+	}
+	scope.policy, err = a.store.ApplicablePolicy(c.Request.Context(), scope.college, scope.cohort)
+	if err != nil {
+		a.fail(c, err)
+		return scope, false
 	}
 	return scope, true
 }
@@ -87,6 +93,24 @@ func recognitionItems(edition competition.Edition, scope recognitionScope, histo
 		}
 		items = append(items, recognitionItem{Recognition: rule, CompetitionID: edition.ID, CompetitionName: edition.Name, Historical: historical})
 	}
+	if policy := scope.policy; policy != nil && policy.RewardSource != nil && (history || policy.Cohort == scope.cohort) {
+		for _, rule := range policy.RewardRules {
+			if rule.CompetitionID != edition.CompetitionID {
+				continue
+			}
+			items = append(items, recognitionItem{
+				Recognition: competition.Recognition{
+					ID: policy.ID + "-" + strings.ToLower(rule.Code), College: policy.College, Cohort: policy.Cohort,
+					Status: "applicable", Conditions: append([]string{rule.Summary}, policy.RewardNotes...),
+					Clause: competition.RecognitionClause{
+						SourceID: policy.RewardSource.SourceID, SourceURL: policy.RewardSource.SourceURL,
+						Section: policy.RewardSource.Section + " · " + rule.Code,
+					},
+				},
+				CompetitionID: edition.ID, CompetitionName: edition.Name, Historical: policy.Cohort < scope.cohort,
+			})
+		}
+	}
 	slices.SortStableFunc(items, func(a, b recognitionItem) int { return b.Cohort - a.Cohort })
 	return items
 }
@@ -108,13 +132,25 @@ func (a *api) recommendation(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	policies := []academic.Policy{}
-	var err error
+	policies, historical := []academic.Policy{}, []academic.Policy{}
 	if scope.college != "" && scope.cohort != 0 {
-		policies, err = a.store.Policies(ctx, scope.college, scope.cohort)
+		collegePolicies, err := a.store.Policies(ctx, scope.college, 0)
 		if err != nil {
 			a.fail(c, err)
 			return
+		}
+		if scope.policy != nil {
+			policies = append(policies, *scope.policy)
+		}
+		for _, policy := range collegePolicies {
+			if scope.policy != nil && policy.ID == scope.policy.ID {
+				continue
+			}
+			if policy.Cohort == scope.cohort {
+				policies = append(policies, policy)
+			} else if policy.Status == "published" && policy.Cohort < scope.cohort {
+				historical = append(historical, policy)
+			}
 		}
 	}
 	general, err := a.store.GeneralPolicy(ctx)
@@ -129,12 +165,14 @@ func (a *api) recommendation(c *gin.Context) {
 	}
 	items := []recognitionItem{}
 	if scope.college != "" && scope.cohort != 0 {
+		editionScope := scope
+		editionScope.policy = nil // Policy reward rules are already included with their source.
 		for _, edition := range editions {
-			items = append(items, recognitionItems(edition.Edition, scope, true)...)
+			items = append(items, recognitionItems(edition.Edition, editionScope, true)...)
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"college": scope.college, "major": scope.major, "cohort": scope.cohort,
-		"policies": policies, "generalPolicy": general, "items": items})
+		"policies": policies, "historicalPolicies": historical, "generalPolicy": general, "items": items})
 }
 
 func matchesRecognition(items []recognitionItem, status string) bool {

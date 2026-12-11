@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 
@@ -110,7 +112,7 @@ type evaluationReview struct {
 }
 
 func (a *api) fetchCourseDetail(ctx context.Context, binding store.BingyanBinding, ref store.CourseRef) (bingyan.Detail, bingyan.Result, error) {
-	query := url.Values{"name": {ref.Name}}
+	query := url.Values{"name": {catalogCourseName(ref.Name)}}
 	if ref.Teacher != "" {
 		query.Set("teacher", ref.Teacher)
 	}
@@ -125,12 +127,84 @@ func (a *api) fetchCourseDetail(ctx context.Context, binding store.BingyanBindin
 	return detail, result, err
 }
 
+// Hustoday prefixes course names with timetable labels such as "[工训]".
+func catalogCourseName(name string) string {
+	name = strings.TrimSpace(name)
+	if label, title, ok := strings.Cut(name, "\n"); ok && strings.HasPrefix(label, "[") && strings.HasSuffix(strings.TrimSpace(label), "]") {
+		name = strings.TrimSpace(title)
+	}
+	return strings.Join(strings.Fields(name), " ")
+}
+
+func missingCourseDetail(err error) bool {
+	var issue *bingyan.Issue
+	return errors.As(err, &issue) && (issue.Status == http.StatusNotFound || issue.Code == "VALIDATION_FAILED")
+}
+
+func (a *api) lookupCourseEvaluation(ctx context.Context, binding store.BingyanBinding, ref store.CourseRef) (bingyan.Detail, bingyan.Result, error) {
+	title := catalogCourseName(ref.Name)
+	var result bingyan.Result
+	if title == "" {
+		return bingyan.Detail{}, result, nil
+	}
+	if utf8.RuneCountInString(title) <= 100 && utf8.RuneCountInString(ref.Teacher) <= 100 {
+		detail, initial, err := a.fetchCourseDetail(ctx, binding, ref)
+		if err == nil || !missingCourseDetail(err) {
+			return detail, initial, err
+		}
+		result = initial
+	}
+
+	runes := []rune(title)
+	keyword := string(runes[:min(50, len(runes))])
+	query := url.Values{"keyword": {keyword}, "page_size": {"50"}}
+	result, err := a.bingyan.Fetch(ctx, binding, bingyan.Search, "", query.Encode())
+	var issue *bingyan.Issue
+	if errors.As(err, &issue) && issue.Status == http.StatusNotFound {
+		return bingyan.Detail{}, result, nil
+	}
+	if err != nil {
+		return bingyan.Detail{}, result, err
+	}
+	search, err := decodeBingyan[bingyan.Page[bingyan.Course]](result)
+	if err != nil {
+		return bingyan.Detail{}, result, err
+	}
+	var sameTitle, sameTeacher []bingyan.Course
+	teachers := strings.FieldsFunc(ref.Teacher, func(r rune) bool { return strings.ContainsRune("、,，;；/\n", r) })
+	for _, course := range search.Items {
+		if textmatch.Normalize(course.Name) != textmatch.Normalize(title) {
+			continue
+		}
+		sameTitle = append(sameTitle, course)
+		if slices.ContainsFunc(teachers, func(teacher string) bool {
+			return textmatch.Normalize(teacher) == textmatch.Normalize(course.Teacher)
+		}) {
+			sameTeacher = append(sameTeacher, course)
+		}
+	}
+	var match bingyan.Course
+	switch {
+	case len(sameTeacher) == 1:
+		match = sameTeacher[0]
+	case len(sameTitle) == 1 && !search.HasMore:
+		match = sameTitle[0]
+	default:
+		return bingyan.Detail{}, result, nil
+	}
+	detail, result, err := a.fetchCourseDetail(ctx, binding, store.CourseRef{Name: match.Name, Teacher: match.Teacher})
+	if missingCourseDetail(err) {
+		err = nil
+	}
+	return detail, result, err
+}
+
 func (a *api) courseEvaluation(c *gin.Context) {
 	binding, refs, ok := a.courseAccess(c)
 	if !ok {
 		return
 	}
-	detail, result, err := a.fetchCourseDetail(c.Request.Context(), binding, refs[0])
+	detail, result, err := a.lookupCourseEvaluation(c.Request.Context(), binding, refs[0])
 	copyBingyanHeaders(c, result.Headers)
 	if err != nil {
 		a.bingyanError(c, err)
