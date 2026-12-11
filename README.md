@@ -97,7 +97,7 @@ go run . import-competitions --source-commit "$data_commit" ../hustorbit-data/da
 
 分组使用 OpenAPI 的 `open`、`upcoming`、`unannounced`、`closed`。未核实或冲突窗口进入 `unannounced`。自然日按北京时间处理，精确时刻通过 `deadlineTime` 返回，日期级截止的该字段为 `null`。晋级窗口不改变报名入口的分组。组队方式缺证据时 `teamModeKnown` 为 `false`，组队筛选跳过这些记录。认定规则交付前，只有 `recognition=unverified` 匹配。
 
-JSON 数据可选补充 `edition_year`、`category`、`eligible_grades`、`event_start`、`event_end` 和 `prep_weeks`。缺少 `edition_year` 时从届次名称或 ID 读取年份。OpenAPI 的级别枚举覆盖国家级、省级和校级。
+JSON 数据可选补充 `edition_year`、`category`、`eligible_grades`、`event_start`、`event_end` 和 `prep_weeks`。缺少 `edition_year` 时从届次名称或 ID 读取年份。已核实学院认定且尚未核实具体届次的赛事可省略年份，公开接口返回 `edition: 0`。这类记录保留原文来源，报名状态依据已核验的报名窗口。OpenAPI 的级别枚举覆盖国家级、省级和校级。
 
 本批接口对应 [前端 OpenAPI](https://github.com/Terrified-of-Logic/hustorbit/blob/main/docs/openapi.yaml)。
 

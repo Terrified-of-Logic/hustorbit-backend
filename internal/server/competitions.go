@@ -206,7 +206,8 @@ func matchesCompetitionKeyword(edition competition.Edition, query string) bool {
 func toCompetitionItem(edition competition.Edition, now time.Time) (competitionItem, bool) {
 	level := map[string]string{"international": "国际级", "national": "国家级", "provincial": "省级", "campus": "校级"}[edition.Level]
 	year := editionYear(edition)
-	if level == "" || year == 0 {
+	// A contest named in a published recognition rule can be listed before its edition is verified.
+	if level == "" || (year == 0 && len(edition.Recognitions) == 0) {
 		return competitionItem{}, false
 	}
 	team := map[string]string{"individual": "solo", "team": "team", "either": "both"}[edition.TeamMode]

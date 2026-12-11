@@ -38,13 +38,22 @@ func TestCompetitionListAndDetailContract(t *testing.T) {
 	open.ID, open.Name, open.CompetitionID, open.TeamMode = "other-2026", "创作大赛", "other", "individual"
 	open.Windows = []competition.Window{{ID: "apply", Scope: "national", Stage: "报名", Entry: true, Verification: "verified",
 		OpensAt: previousDay, ClosesAt: nextDay, SourceID: "notice"}}
-	editions := []competition.Edition{edition, history, open}
+	catalog := edition
+	catalog.ID, catalog.CompetitionID, catalog.Label = "recognized-catalog", "recognized", "届次待核实"
+	catalog.Name, catalog.Windows = "认定名录赛事", nil
+	catalog.Recognitions = []competition.Recognition{{
+		ID: "rule", College: "计算机科学与技术学院", Cohort: 2027, Status: "listed",
+		Clause: competition.RecognitionClause{SourceID: "notice", Section: "赛事名录"},
+	}}
+	untitled := catalog
+	untitled.ID, untitled.CompetitionID, untitled.Recognitions = "uncited-catalog", "uncited", nil
+	editions := []competition.Edition{edition, history, open, catalog}
 	for i := range competitionPageSize {
 		row := open
 		row.ID = fmt.Sprintf("filler-%02d-2026", i)
 		editions = append(editions, row)
 	}
-	if _, err := db.ImportCompetitions(t.Context(), editions, ""); err != nil {
+	if _, err := db.ImportCompetitions(t.Context(), append(editions, untitled), ""); err != nil {
 		t.Fatal(err)
 	}
 	type listResponse struct {
@@ -79,6 +88,11 @@ func TestCompetitionListAndDetailContract(t *testing.T) {
 	if dateOnly.DeadlineTime != nil || dateOnly.RegistrationEnd == nil || *dateOnly.RegistrationEnd != nextDay {
 		t.Fatalf("unexpected date-only deadline: %+v", dateOnly)
 	}
+	catalogDetail := bodyAs[competitionItem](t, call(t, handler, "GET", "/api/v1/content/competitions/recognized-catalog", "", "", 200))
+	if catalogDetail.Edition != 0 || catalogDetail.Status != "unannounced" || catalogDetail.RegistrationEnd != nil {
+		t.Fatalf("unexpected recognition catalog detail: %+v", catalogDetail)
+	}
+	assertErrorCode(t, call(t, handler, "GET", path+"/uncited-catalog", "", token, 404), "NOT_FOUND")
 	assertErrorCode(t, call(t, handler, "GET", path+"/absent", "", token, 404), "NOT_FOUND")
 
 	first := bodyAs[listResponse](t, call(t, handler, "GET", path, "", token, 200))
