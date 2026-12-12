@@ -190,6 +190,30 @@ func (s *Store) HideRecommendation(ctx context.Context, userID int64, id string)
 	return err
 }
 
+// HiddenRecommendationIDs lists hidden cards oldest first, so the client can offer a restore list.
+func (s *Store) HiddenRecommendationIDs(ctx context.Context, userID int64) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT id FROM hidden_recommendations WHERE user_id=? ORDER BY rowid", userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	return items, rows.Err()
+}
+
+func (s *Store) RestoreRecommendation(ctx context.Context, userID int64, id string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM hidden_recommendations WHERE user_id=? AND id=?", userID, id)
+	return err
+}
+
 func (s *Store) NotificationSubscribers(ctx context.Context) ([]int64, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT user_id FROM competition_favorites ORDER BY user_id")
 	if err != nil {

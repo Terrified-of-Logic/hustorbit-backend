@@ -23,6 +23,8 @@ func (a *api) registerWorkspaceRoutes(account *gin.RouterGroup) {
 	auth.GET("/notification-preferences", a.getNotificationPreferences)
 	auth.PUT("/notification-preferences", a.saveNotificationPreferences)
 	auth.POST("/recommendations/:id/hide", a.hideRecommendation)
+	auth.DELETE("/recommendations/:id/hide", a.restoreRecommendation)
+	auth.GET("/recommendations/hidden", a.listHiddenRecommendations)
 	auth.GET("/courses/manual", a.getManualCourses)
 	auth.POST("/courses/manual", a.saveManualCourse)
 	auth.DELETE("/courses/manual/:id", a.deleteManualCourse)

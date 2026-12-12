@@ -181,6 +181,28 @@ func (a *api) hideRecommendation(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+func (a *api) restoreRecommendation(c *gin.Context) {
+	id := c.Param("id")
+	if !validText(id, 160) {
+		validationError(c, "id", "推荐标识无效")
+		return
+	}
+	if err := a.store.RestoreRecommendation(c.Request.Context(), currentUser(c).ID, id); err != nil {
+		a.fail(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (a *api) listHiddenRecommendations(c *gin.Context) {
+	items, err := a.store.HiddenRecommendationIDs(c.Request.Context(), currentUser(c).ID)
+	if err != nil {
+		a.fail(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items})
+}
+
 func (s *Server) RunNotifications(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
