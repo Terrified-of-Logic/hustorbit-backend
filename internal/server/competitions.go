@@ -26,6 +26,7 @@ type competitionItem struct {
 	// Eligible, Fit, Reason and Unknowns come from the shared ranking and are
 	// only present when personalization is on.
 	Eligible             *bool    `json:"eligible,omitempty"`
+	FitCoverage          *int     `json:"fitCoverage,omitempty"`
 	Fit                  *int     `json:"fit,omitempty"`
 	Reason               string   `json:"reason,omitempty"`
 	Unknowns             []string `json:"unknowns,omitempty"`

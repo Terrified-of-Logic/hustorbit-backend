@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -39,7 +40,42 @@ func (a *api) newRanking(ctx context.Context, userID int64, profile store.Profil
 		return ranking{}, err
 	}
 
-	return ranking{personalized: true, student: rankingStudent(profile, grade, hours), scope: scope}, nil
+	student := rankingStudent(profile, grade, hours)
+	if err := a.addAcademicBackground(ctx, userID, settings.Consent, &student); err != nil {
+		return ranking{}, err
+	}
+	return ranking{personalized: true, student: student, scope: scope}, nil
+}
+
+func (a *api) addAcademicBackground(ctx context.Context, userID int64, consent store.AIConsent, student *recommend.Student) error {
+	if consent.ShareCourses {
+		courses, err := a.store.ManualCourses(ctx, userID)
+		if err != nil {
+			return err
+		}
+		for _, course := range courses {
+			student.Background.Add(course.Name, .78)
+		}
+		refs, err := a.store.BingyanCourses(ctx, store.BingyanBinding{UserID: userID})
+		if err != nil {
+			return err
+		}
+		for _, course := range refs {
+			student.Background.Add(course.Name, .78)
+		}
+	}
+	if consent.ShareGrades {
+		grades, err := a.store.Grades(ctx, userID)
+		if err != nil {
+			return err
+		}
+		for _, g := range grades {
+			if g.Score >= 60 {
+				student.Background.Add(g.Name, .8+.2*min(1, (g.Score-60)/40))
+			}
+		}
+	}
+	return nil
 }
 
 // rankingFor returns the ranking for the request's signed-in user. A public
@@ -70,6 +106,9 @@ func (r ranking) apply(edition competition.Edition, item *competitionItem, recog
 	}
 	ranked := recommend.Rank(r.student, rankingCompetition(edition, *item, recognition, now))
 	eligible, fit := ranked.Eligible, ranked.Fit
+	if eligible {
+		item.FitCoverage = &ranked.Coverage
+	}
 	item.Eligible, item.Fit, item.Reason, item.Unknowns = &eligible, &fit, ranked.Reason, ranked.Unknowns
 	return ranked
 }
@@ -77,19 +116,32 @@ func (r ranking) apply(edition competition.Edition, item *competitionItem, recog
 // rankingStudent maps the stored profile onto the shared ranking input. A nil
 // hours pointer means the profile does not state a weekly commitment.
 func rankingStudent(profile store.Profile, grade string, hours *float64) recommend.Student {
-	return recommend.Student{
+	student := recommend.Student{
+		Major:               profile.Major,
 		Grade:               grade,
 		Interests:           profile.Interests,
 		WeeklyHours:         hours,
 		TeamPreference:      profile.TeamPreference,
 		WantsRecommendation: profile.WantsPostgraduateRecommendation,
 	}
+	student.Prepare()
+	if exp := profile.CompetitionExperience; !strings.Contains(exp, "没") && !strings.Contains(exp, "未参加") && !strings.HasPrefix(exp, "无") {
+		student.Background.Add(exp, 1)
+	}
+	return student
 }
 
 // rankingCompetition maps a published edition onto the shared ranking input.
 // Unverified catalog fields stay empty so the ranking reports them as unknown.
 func rankingCompetition(edition competition.Edition, item competitionItem, recognition string, now time.Time) recommend.Competition {
+	titles := []string{edition.Name}
+	titles = append(titles, edition.Aliases...)
+	for _, track := range edition.Tracks {
+		titles = append(titles, track.Name)
+	}
 	return recommend.Competition{
+		Title:          strings.Join(titles, "|"),
+		Description:    edition.Description,
 		Topics:         edition.Topics,
 		EligibleGrades: edition.EligibleGrades,
 		TeamMode:       edition.TeamMode,

@@ -4,6 +4,7 @@ package recommend
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -13,13 +14,10 @@ import (
 const (
 	// comfortableWeeklyHours is the weekly effort the catalog's prep weeks assume.
 	comfortableWeeklyHours = 6.0
-	// unknownScore keeps an unverified or unfilled component from tilting the fit either way.
-	unknownScore = 0.5
-
-	recognitionListed     = "listed"
-	recognitionApplicable = "applicable"
-	recognitionExcluded   = "excluded"
-	recognitionReference  = "reference"
+	recognitionListed      = "listed"
+	recognitionApplicable  = "applicable"
+	recognitionExcluded    = "excluded"
+	recognitionReference   = "reference"
 
 	teamIndividual = "individual"
 	teamTeam       = "team"
@@ -45,6 +43,10 @@ var aliases = func() map[string]string {
 
 // Student is the profile input the ranking reads. Empty fields are unknown.
 type Student struct {
+	Major               string
+	Background          Background
+	major               subject
+	interests           []subject
 	Grade               string
 	Interests           []string
 	WeeklyHours         *float64
@@ -54,8 +56,9 @@ type Student struct {
 
 // Competition is the catalog input the ranking reads.
 type Competition struct {
-	Topics         []string
-	EligibleGrades []string
+	Title, Description string
+	Topics             []string
+	EligibleGrades     []string
 	// TeamMode is individual, team, either, or empty when unverified.
 	TeamMode string
 	// PrepWeeks is the suggested preparation time; nil when unverified.
@@ -72,6 +75,8 @@ type Result struct {
 	Eligible bool
 	// Fit is the 0–100 suitability score.
 	Fit int
+	// Coverage is the sum of observed weights, not a probability.
+	Coverage int
 	// Reason is one plain sentence: what matches, then what works against it.
 	Reason string
 	// Unknowns lists missing competition facts.
@@ -80,6 +85,7 @@ type Result struct {
 
 // component is one scored dimension of the fit.
 type component struct {
+	known bool
 	id    componentKind
 	score float64
 	// matches and caveats are sentence fragments; caveats read after 「但」.
@@ -124,19 +130,15 @@ func TeamPreference(value string) string {
 
 // Rank scores one competition for one student. Only an official eligibility
 // mismatch makes a competition ineligible; unverified data is reported as
-// unknown and scored neutrally.
+// unknown and excluded from the weighted sum.
 func Rank(student Student, competition Competition) Result {
 	if len(competition.EligibleGrades) > 0 && student.Grade != "" &&
 		!slices.Contains(competition.EligibleGrades, student.Grade) {
 		return Result{Eligible: false, Reason: fmt.Sprintf("仅限%s参加，你目前不符合条件",
 			strings.Join(competition.EligibleGrades, "、")), Unknowns: []string{}}
 	}
-	parts := []component{
-		interestComponent(student, competition),
-		recognitionComponent(student, competition),
-		teamComponent(student, competition),
-		timeComponent(student, competition),
-	}
+	parts := append(directionComponents(student, competition),
+		recognitionComponent(student, competition), teamComponent(student, competition), timeComponent(student, competition))
 	result := Result{Eligible: true, Unknowns: []string{}}
 	if len(competition.EligibleGrades) == 0 {
 		result.Unknowns = append(result.Unknowns, "年级资格待核实")
@@ -147,86 +149,54 @@ func Rank(student Student, competition Competition) Result {
 		caveats = append(caveats, part.caveats...)
 		result.Unknowns = append(result.Unknowns, part.unverif...)
 	}
-	fit := 0.0
-	for _, part := range parts {
-		fit += part.score * weight(part.id, student.WantsRecommendation)
+	// Normalize over observed dimensions only. A small prior keeps a single
+	// weak signal (e.g. team mode alone) from producing 0 or 100.
+	weights := [...]int{25, 20, 20, 15, 10, 10}
+	if intent := student.WantsRecommendation; intent == nil {
+		weights[kindInterest], weights[kindRecognition] = 30, 10
+	} else if !*intent {
+		weights = [...]int{30, 25, 20, 0, 15, 10}
 	}
-	result.Fit = int(fit*100 + 0.5)
+	weighted := 0.
+	for _, p := range parts {
+		if p.known {
+			w := weights[p.id]
+			result.Coverage += w
+			weighted += p.score * float64(w)
+		}
+	}
+	const prior = 15
+	result.Fit = int(math.Round(100 * (weighted + prior*.5) / (float64(result.Coverage) + prior)))
 	result.Reason = sentence(matches, caveats)
 	return result
-}
-
-// weight returns the share of the fit one component carries. The recognition
-// share follows the student's recommendation intent; what it gives up goes to
-// interest when the student wants recommendation and to team fit when not.
-func weight(kind componentKind, intent *bool) float64 {
-	interest, recognition, team := 0.45, 0.20, 0.10
-	switch {
-	case intent == nil:
-	case *intent:
-		interest, recognition = 0.40, 0.35
-	default:
-		recognition, team = 0.05, 0.15
-	}
-	switch kind {
-	case kindInterest:
-		return interest
-	case kindRecognition:
-		return recognition
-	case kindTeam:
-		return team
-	default:
-		return 1 - interest - recognition - team
-	}
 }
 
 type componentKind int
 
 const (
 	kindInterest componentKind = iota
+	kindMajor
+	kindBackground
 	kindRecognition
 	kindTeam
 	kindTime
 )
 
-func interestComponent(student Student, competition Competition) component {
-	part := component{id: kindInterest, score: unknownScore}
-	if len(competition.Topics) == 0 {
-		part.unverif = append(part.unverif, "比赛方向待核实")
-		return part
-	}
-	if len(student.Interests) == 0 {
-		return part
-	}
-	part.score = 0
-	matched := map[string]bool{}
-	for _, topic := range competition.Topics {
-		canonical := Topic(topic)
-		key := textmatch.Normalize(canonical)
-		if matched[key] || !slices.ContainsFunc(student.Interests, func(interest string) bool {
-			return Similarity(interest, topic) == 1
-		}) {
-			continue
-		}
-		matched[key] = true
-		part.score = 1
-		part.matches = append(part.matches, "匹配"+canonical+"兴趣")
-	}
-	return part
-}
-
 func recognitionComponent(student Student, competition Competition) component {
-	part := component{id: kindRecognition, score: unknownScore}
+	part := component{id: kindRecognition}
+	if student.WantsRecommendation != nil && !*student.WantsRecommendation {
+		return part
+	}
 	switch competition.Recognition {
 	case recognitionListed, recognitionApplicable:
+		part.known = true
 		part.score = 1
 		part.matches = append(part.matches, "本院推免细则列明，获奖后按条件认定")
-		if student.WantsRecommendation != nil && !*student.WantsRecommendation {
-			part.caveats = append(part.caveats, "你暂不考虑推免")
-		}
 	case recognitionReference:
+		part.known, part.score = true, .65
 		part.matches = append(part.matches, "本院往届加分细则列明，可作参考")
 	case recognitionExcluded:
+		part.known = true
 		part.score = 0
 		part.caveats = append(part.caveats, "本院推免细则明确排除该赛事")
 	}
@@ -234,7 +204,7 @@ func recognitionComponent(student Student, competition Competition) component {
 }
 
 func teamComponent(student Student, competition Competition) component {
-	part := component{id: kindTeam, score: unknownScore}
+	part := component{id: kindTeam}
 	mode := competition.TeamMode
 	if mode != teamIndividual && mode != teamTeam && mode != teamEither {
 		part.unverif = append(part.unverif, "组队方式待核实")
@@ -244,6 +214,7 @@ func teamComponent(student Student, competition Competition) component {
 	if preference == "" {
 		return part
 	}
+	part.known = true
 	switch {
 	case mode == teamEither:
 		part.score = 1
@@ -266,7 +237,7 @@ func teamComponent(student Student, competition Competition) component {
 }
 
 func timeComponent(student Student, competition Competition) component {
-	part := component{id: kindTime, score: unknownScore}
+	part := component{id: kindTime}
 	scores := []float64{}
 	if competition.PrepWeeks != nil && *competition.PrepWeeks > 0 && competition.DaysToDeadline != nil {
 		days, weeks := max(*competition.DaysToDeadline, 0), *competition.PrepWeeks
@@ -279,12 +250,13 @@ func timeComponent(student Student, competition Competition) component {
 	}
 	if student.WeeklyHours != nil {
 		hours := *student.WeeklyHours
-		scores = append(scores, min(1, hours/comfortableWeeklyHours))
+		scores = append(scores, max(0, min(1, hours/comfortableWeeklyHours)))
 		if hours < comfortableWeeklyHours {
 			part.caveats = append(part.caveats, fmt.Sprintf("你每周可投入 %s 小时，备赛时间偏紧", formatHours(hours)))
 		}
 	}
 	if len(scores) > 0 {
+		part.known = true
 		total := 0.0
 		for _, score := range scores {
 			total += score

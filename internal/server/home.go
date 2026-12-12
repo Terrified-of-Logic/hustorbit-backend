@@ -16,16 +16,17 @@ import (
 )
 
 type homeCard struct {
-	ID       string   `json:"id"`
-	Type     string   `json:"type"`
-	Title    string   `json:"title"`
-	TargetID string   `json:"targetId"`
-	Reason   string   `json:"reason"`
-	Status   string   `json:"status,omitempty"`
-	DueDate  *string  `json:"dueDate,omitempty"`
-	URL      string   `json:"url,omitempty"`
-	Fit      *int     `json:"fit,omitempty"`
-	Unknowns []string `json:"unknowns,omitempty"`
+	ID          string   `json:"id"`
+	Type        string   `json:"type"`
+	Title       string   `json:"title"`
+	TargetID    string   `json:"targetId"`
+	Reason      string   `json:"reason"`
+	Status      string   `json:"status,omitempty"`
+	DueDate     *string  `json:"dueDate,omitempty"`
+	URL         string   `json:"url,omitempty"`
+	FitCoverage *int     `json:"fitCoverage,omitempty"`
+	Fit         *int     `json:"fit,omitempty"`
+	Unknowns    []string `json:"unknowns,omitempty"`
 }
 
 func fitOf(card homeCard) int {
@@ -116,7 +117,7 @@ func (a *api) home(c *gin.Context) {
 			fit = &value
 		}
 		cards = append(cards, homeCard{ID: id, Type: "competition", Title: item.Name, TargetID: item.ID, Reason: reason,
-			Status: item.Status, DueDate: item.RegistrationEnd, Fit: fit, Unknowns: unknowns})
+			Status: item.Status, DueDate: item.RegistrationEnd, Fit: fit, FitCoverage: item.FitCoverage, Unknowns: unknowns})
 	}
 	slices.SortFunc(cards, func(left, right homeCard) int {
 		if byFit := fitOf(right) - fitOf(left); byFit != 0 {
