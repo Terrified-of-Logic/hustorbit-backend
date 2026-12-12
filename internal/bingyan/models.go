@@ -57,17 +57,20 @@ type Page[T any] struct {
 	HasMore  bool `json:"has_more"`
 }
 
+type WikiCategory struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Aliases []string `json:"aliases"`
+}
+
 type Material struct {
-	ID            string   `json:"id"`
-	Title         string   `json:"title"`
-	URL           string   `json:"url"`
-	Tags          []string `json:"tags"`
-	DownloadCount int      `json:"download_count"`
-	UpdatedAt     string   `json:"updated_at"`
-	Category      struct {
-		Name    string   `json:"name"`
-		Aliases []string `json:"aliases"`
-	} `json:"category"`
+	ID            string       `json:"id"`
+	Title         string       `json:"title"`
+	URL           string       `json:"url"`
+	Tags          []string     `json:"tags"`
+	DownloadCount int          `json:"download_count"`
+	UpdatedAt     string       `json:"updated_at"`
+	Category      WikiCategory `json:"category"`
 }
 
 type Detail struct {

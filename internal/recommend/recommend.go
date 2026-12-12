@@ -11,10 +11,6 @@ import (
 )
 
 const (
-	minSimilarity         = 0.6
-	containmentSimilarity = 0.9
-	minRunes              = 2
-	maxRunes              = 64
 	// comfortableWeeklyHours is the weekly effort the catalog's prep weeks assume.
 	comfortableWeeklyHours = 6.0
 	// unknownScore keeps an unverified or unfilled component from tilting the fit either way.
@@ -23,6 +19,7 @@ const (
 	recognitionListed     = "listed"
 	recognitionApplicable = "applicable"
 	recognitionExcluded   = "excluded"
+	recognitionReference  = "reference"
 
 	teamIndividual = "individual"
 	teamTeam       = "team"
@@ -33,7 +30,7 @@ const (
 // count as one interest.
 var aliasGroups = [...][]string{
 	{"超算", "HPC", "高性能计算", "超级计算", "高性能计算集群"},
-	{"数模", "数学建模", "建模"},
+	{"数模", "数学建模"},
 }
 
 var aliases = func() map[string]string {
@@ -65,7 +62,7 @@ type Competition struct {
 	PrepWeeks *int
 	// DaysToDeadline counts calendar days until registration closes; nil when unannounced.
 	DaysToDeadline *int
-	// Recognition is listed, applicable, excluded, or empty when unverified.
+	// Recognition is listed, applicable, reference, excluded, or empty when unverified.
 	Recognition string
 }
 
@@ -77,7 +74,7 @@ type Result struct {
 	Fit int
 	// Reason is one plain sentence: what matches, then what works against it.
 	Reason string
-	// Unknowns lists what could not be verified from the catalog or the profile.
+	// Unknowns lists missing competition facts.
 	Unknowns []string
 }
 
@@ -88,7 +85,6 @@ type component struct {
 	// matches and caveats are sentence fragments; caveats read after 「但」.
 	matches []string
 	caveats []string
-	missing []string
 	unverif []string
 }
 
@@ -100,29 +96,11 @@ func Topic(label string) string {
 	return strings.TrimSpace(label)
 }
 
-// Similarity scores two labels from 0 to 1: canonical equality, containment,
-// then the longest common subsequence. Labels of one rune or beyond maxRunes
-// only match exactly, so a stray character or a pasted paragraph is not an interest.
+// Similarity matches normalized topics and explicit synonyms.
 func Similarity(left, right string) float64 {
-	canonicalLeft, canonicalRight := Topic(left), Topic(right)
-	if canonicalLeft != "" && canonicalLeft == canonicalRight {
+	key := textmatch.Normalize(Topic(left))
+	if key != "" && key == textmatch.Normalize(Topic(right)) {
 		return 1
-	}
-	a, b := []rune(textmatch.Normalize(left)), []rune(textmatch.Normalize(right))
-	if len(a) == 0 || len(b) == 0 {
-		return 0
-	}
-	if slices.Equal(a, b) {
-		return 1
-	}
-	if len(a) < minRunes || len(b) < minRunes || len(a) > maxRunes || len(b) > maxRunes {
-		return 0
-	}
-	if strings.Contains(string(a), string(b)) || strings.Contains(string(b), string(a)) {
-		return containmentSimilarity
-	}
-	if dice := textmatch.Dice(a, b); dice >= minSimilarity {
-		return dice
 	}
 	return 0
 }
@@ -167,9 +145,6 @@ func Rank(student Student, competition Competition) Result {
 	for _, part := range parts {
 		matches = append(matches, part.matches...)
 		caveats = append(caveats, part.caveats...)
-		for _, field := range part.missing {
-			result.Unknowns = append(result.Unknowns, "画像未填写："+field)
-		}
 		result.Unknowns = append(result.Unknowns, part.unverif...)
 	}
 	fit := 0.0
@@ -218,59 +193,42 @@ func interestComponent(student Student, competition Competition) component {
 	part := component{id: kindInterest, score: unknownScore}
 	if len(competition.Topics) == 0 {
 		part.unverif = append(part.unverif, "比赛方向待核实")
-	}
-	if len(student.Interests) == 0 {
-		part.missing = append(part.missing, "兴趣")
 		return part
 	}
-	best, matched := 0.0, map[string]bool{}
-	for _, interest := range student.Interests {
-		for _, topic := range competition.Topics {
-			similarity := Similarity(interest, topic)
-			if similarity < minSimilarity {
-				continue
-			}
-			best = max(best, similarity)
-			canonical := Topic(topic)
-			if matched[canonical] {
-				continue
-			}
-			matched[canonical] = true
-			if similarity == 1 {
-				part.matches = append(part.matches, "匹配"+canonical+"兴趣")
-			} else {
-				part.matches = append(part.matches, fmt.Sprintf("兴趣「%s」与「%s」相近", strings.TrimSpace(interest), canonical))
-			}
-		}
+	if len(student.Interests) == 0 {
+		return part
 	}
-	if len(competition.Topics) > 0 {
-		part.score = best
+	part.score = 0
+	matched := map[string]bool{}
+	for _, topic := range competition.Topics {
+		canonical := Topic(topic)
+		key := textmatch.Normalize(canonical)
+		if matched[key] || !slices.ContainsFunc(student.Interests, func(interest string) bool {
+			return Similarity(interest, topic) == 1
+		}) {
+			continue
+		}
+		matched[key] = true
+		part.score = 1
+		part.matches = append(part.matches, "匹配"+canonical+"兴趣")
 	}
 	return part
 }
 
 func recognitionComponent(student Student, competition Competition) component {
 	part := component{id: kindRecognition, score: unknownScore}
-	if student.WantsRecommendation == nil {
-		part.missing = append(part.missing, "推免意向")
-	}
 	switch competition.Recognition {
 	case recognitionListed, recognitionApplicable:
 		part.score = 1
-		switch {
-		case student.WantsRecommendation == nil:
-			part.matches = append(part.matches, "本院推免细则列明")
-		case *student.WantsRecommendation:
-			part.matches = append(part.matches, "本院推免细则列明，计入推免认定")
-		default:
-			part.matches = append(part.matches, "本院推免细则列明")
+		part.matches = append(part.matches, "本院推免细则列明，获奖后按条件认定")
+		if student.WantsRecommendation != nil && !*student.WantsRecommendation {
 			part.caveats = append(part.caveats, "你暂不考虑推免")
 		}
+	case recognitionReference:
+		part.matches = append(part.matches, "本院往届加分细则列明，可作参考")
 	case recognitionExcluded:
 		part.score = 0
 		part.caveats = append(part.caveats, "本院推免细则明确排除该赛事")
-	default:
-		part.unverif = append(part.unverif, "本院推免认定待核实")
 	}
 	return part
 }
@@ -284,7 +242,6 @@ func teamComponent(student Student, competition Competition) component {
 	}
 	preference := TeamPreference(student.TeamPreference)
 	if preference == "" {
-		part.missing = append(part.missing, "组队偏好")
 		return part
 	}
 	switch {
@@ -311,9 +268,7 @@ func teamComponent(student Student, competition Competition) component {
 func timeComponent(student Student, competition Competition) component {
 	part := component{id: kindTime, score: unknownScore}
 	scores := []float64{}
-	if competition.PrepWeeks == nil || *competition.PrepWeeks <= 0 {
-		part.unverif = append(part.unverif, "建议备赛时长待核实")
-	} else if competition.DaysToDeadline != nil {
+	if competition.PrepWeeks != nil && *competition.PrepWeeks > 0 && competition.DaysToDeadline != nil {
 		days, weeks := max(*competition.DaysToDeadline, 0), *competition.PrepWeeks
 		scores = append(scores, min(1, float64(days)/float64(weeks*7)))
 		if days < weeks*7 {
@@ -322,9 +277,7 @@ func timeComponent(student Student, competition Competition) component {
 			part.matches = append(part.matches, fmt.Sprintf("距报名截止还有 %d 天，建议备赛 %d 周", days, weeks))
 		}
 	}
-	if student.WeeklyHours == nil {
-		part.missing = append(part.missing, "每周投入")
-	} else {
+	if student.WeeklyHours != nil {
 		hours := *student.WeeklyHours
 		scores = append(scores, min(1, hours/comfortableWeeklyHours))
 		if hours < comfortableWeeklyHours {

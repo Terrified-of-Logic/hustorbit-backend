@@ -47,9 +47,10 @@ func mockExtractionProvider(t *testing.T, extract func(*http.Request) string) *h
 		}
 		answer := "收到"
 		if input.ResponseFormat.Type == "json_object" {
-			if len(input.Messages) != 2 || input.Messages[1].Role != "user" || !strings.Contains(input.Messages[1].Content, "每周能投入 5 小时") ||
-				strings.Contains(input.Messages[1].Content, "原有兴趣") || !strings.Contains(input.Messages[0].Content, "JSON") {
-				t.Error("extractor did not receive just the user message and instructions")
+			if len(input.Messages) < 2 || input.Messages[len(input.Messages)-1].Role != "user" ||
+				!strings.Contains(input.Messages[len(input.Messages)-1].Content, "每周能投入 5 小时") ||
+				strings.Contains(input.Messages[len(input.Messages)-1].Content, "原有兴趣") || !strings.Contains(input.Messages[0].Content, "JSON") {
+				t.Error("extractor did not receive the expected latest message and instructions")
 			}
 			answer = extract(r)
 		}
@@ -204,11 +205,11 @@ func TestProfileCorrectionCandidates(t *testing.T) {
 			t.Error("unexpected extraction model request")
 		} else if input.ResponseFormat.Type == "json_object" {
 			answer = `{"candidates":[],"clarifications":[]}`
-			if len(input.Messages) != 2 || input.Messages[0].Role != "system" || input.Messages[1].Role != "user" {
-				t.Error("extractor did not receive instructions and one user message")
+			if len(input.Messages) < 2 || input.Messages[0].Role != "system" || input.Messages[len(input.Messages)-1].Role != "user" {
+				t.Error("extractor did not receive instructions and the current user message")
 			} else {
 				for message, stub := range answers {
-					if strings.Contains(input.Messages[1].Content, message) {
+					if strings.Contains(input.Messages[len(input.Messages)-1].Content, message) {
 						answer = stub
 						break
 					}
@@ -245,6 +246,13 @@ func TestProfileCorrectionCandidates(t *testing.T) {
 		if processed, err := srv.api.processExtraction(t.Context()); err != nil || !processed {
 			t.Fatalf("%q was not processed: %v", message, err)
 		}
+		if i == 2 {
+			questions := readCandidates(t, srv.Handler, alice).Clarifications
+			if len(questions) != 1 || questions[0].SourceMessageID != "m3" ||
+				len(questions[0].Fields) != 1 || questions[0].Fields[0] != "weeklyHours" {
+				t.Fatalf("specific ambiguity was not surfaced: %+v", questions)
+			}
+		}
 	}
 
 	listed := readCandidates(t, srv.Handler, alice)
@@ -269,10 +277,8 @@ func TestProfileCorrectionCandidates(t *testing.T) {
 	if _, ok := items["interests:week"]; ok {
 		t.Fatal("a week-scoped candidate was accepted for a list field")
 	}
-	if len(listed.Clarifications) != 1 || listed.Clarifications[0].Question != "要把每周投入改成 2 小时，还是只改这周？" ||
-		len(listed.Clarifications[0].Fields) != 1 || listed.Clarifications[0].Fields[0] != "weeklyHours" ||
-		listed.Clarifications[0].SourceMessageID != "m3" {
-		t.Fatalf("ambiguous statement must become a question, not a guess: %+v", listed.Clarifications)
+	if len(listed.Clarifications) != 0 {
+		t.Fatalf("the explicit follow-up should resolve the previous question: %+v", listed.Clarifications)
 	}
 	if listed.WeeklyHours == nil || *listed.WeeklyHours != 10 {
 		t.Fatalf("pending candidates changed the effective hours: %+v", listed.WeeklyHours)
@@ -299,10 +305,6 @@ func TestProfileCorrectionCandidates(t *testing.T) {
 	profile = bodyAs[struct{ Profile profileResponse }](t, call(t, srv.Handler, "GET", "/api/v1/me", "", alice, 200)).Profile
 	if len(profile.Interests) != 1 || profile.Interests[0] != "算法" {
 		t.Fatalf("removal candidate did not apply: %+v", profile.Interests)
-	}
-	call(t, srv.Handler, "DELETE", "/api/v1/profile/clarifications/"+listed.Clarifications[0].ID, "", alice, 204)
-	if got := readCandidates(t, srv.Handler, alice); len(got.Clarifications) != 0 {
-		t.Fatalf("clarification was not dismissed: %+v", got.Clarifications)
 	}
 	assertErrorCode(t, call(t, srv.Handler, "DELETE", "/api/v1/profile/clarifications/absent", "", alice, 404), "NOT_FOUND")
 }

@@ -28,7 +28,7 @@ func (a *api) newRanking(ctx context.Context, userID int64, profile store.Profil
 		return ranking{}, err
 	}
 	if !settings.Personalization {
-		return ranking{}, nil
+		return ranking{scope: scope}, nil
 	}
 	grade := ""
 	if shown := profileOf(profile); shown != nil {
@@ -38,12 +38,7 @@ func (a *api) newRanking(ctx context.Context, userID int64, profile store.Profil
 	if err != nil {
 		return ranking{}, err
 	}
-	if scope.policy == nil {
-		scope.policy, err = a.store.ApplicablePolicy(ctx, scope.college, scope.cohort)
-		if err != nil {
-			return ranking{}, err
-		}
-	}
+
 	return ranking{personalized: true, student: rankingStudent(profile, grade, hours), scope: scope}, nil
 }
 
@@ -59,16 +54,21 @@ func (a *api) rankingFor(c *gin.Context, now time.Time) (ranking, error) {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return ranking{}, err
 	}
-	return a.newRanking(c.Request.Context(), user.ID, profile, scopeOfProfile(profile), now)
+	scope := scopeOfProfile(profile)
+	scope.policy, err = a.store.ApplicablePolicy(c.Request.Context(), scope.college, scope.cohort)
+	if err != nil {
+		return ranking{}, err
+	}
+	return a.newRanking(c.Request.Context(), user.ID, profile, scope, now)
 }
 
 // apply scores one edition and writes the ranking fields onto its item. The
 // zero ranking leaves the item untouched.
-func (r ranking) apply(edition competition.Edition, item *competitionItem, now time.Time) recommend.Result {
+func (r ranking) apply(edition competition.Edition, item *competitionItem, recognition string, now time.Time) recommend.Result {
 	if !r.personalized {
 		return recommend.Result{}
 	}
-	ranked := recommend.Rank(r.student, rankingCompetition(edition, *item, r.scope, now))
+	ranked := recommend.Rank(r.student, rankingCompetition(edition, *item, recognition, now))
 	eligible, fit := ranked.Eligible, ranked.Fit
 	item.Eligible, item.Fit, item.Reason, item.Unknowns = &eligible, &fit, ranked.Reason, ranked.Unknowns
 	return ranked
@@ -88,34 +88,15 @@ func rankingStudent(profile store.Profile, grade string, hours *float64) recomme
 
 // rankingCompetition maps a published edition onto the shared ranking input.
 // Unverified catalog fields stay empty so the ranking reports them as unknown.
-func rankingCompetition(edition competition.Edition, item competitionItem, scope recognitionScope, now time.Time) recommend.Competition {
+func rankingCompetition(edition competition.Edition, item competitionItem, recognition string, now time.Time) recommend.Competition {
 	return recommend.Competition{
 		Topics:         edition.Topics,
 		EligibleGrades: edition.EligibleGrades,
 		TeamMode:       edition.TeamMode,
 		PrepWeeks:      edition.PrepWeeks,
 		DaysToDeadline: daysUntil(item.RegistrationEnd, now),
-		Recognition:    recognitionStatus(edition, scope),
+		Recognition:    recognition,
 	}
-}
-
-// recognitionStatus reports the strongest applicable rule for the student's
-// college and cohort: listed or applicable first, then excluded. An empty
-// string means nothing is verified for this scope.
-func recognitionStatus(edition competition.Edition, scope recognitionScope) string {
-	if scope.college == "" || scope.cohort == 0 {
-		return ""
-	}
-	status := ""
-	for _, item := range recognitionItems(edition, scope, false) {
-		switch item.Status {
-		case "listed", "applicable":
-			return item.Status
-		case "excluded":
-			status = "excluded"
-		}
-	}
-	return status
 }
 
 // daysUntil counts Beijing calendar days from today to a YYYY-MM-DD date.

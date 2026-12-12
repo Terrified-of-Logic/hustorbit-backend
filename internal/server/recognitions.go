@@ -28,6 +28,7 @@ type recognitionItem struct {
 	CompetitionID   string `json:"competitionId"`
 	CompetitionName string `json:"competitionName"`
 	Historical      bool   `json:"historical"`
+	Reference       bool   `json:"reference,omitempty"`
 }
 
 func (a *api) recognitionScope(c *gin.Context) (recognitionScope, bool) {
@@ -67,6 +68,10 @@ func scopeOfProfile(profile store.Profile) recognitionScope {
 	return scope
 }
 
+func (s recognitionScope) complete() bool {
+	return s.college != "" && s.major != "" && s.cohort != 0
+}
+
 func (s recognitionScope) matches(rule competition.Recognition) bool {
 	return (s.college == "" || s.college == rule.College) &&
 		(len(rule.Majors) == 0 || (s.major != "" && slices.Contains(rule.Majors, s.major))) &&
@@ -75,12 +80,17 @@ func (s recognitionScope) matches(rule competition.Recognition) bool {
 
 func recognitionItems(edition competition.Edition, scope recognitionScope, history bool) []recognitionItem {
 	items := make([]recognitionItem, 0, len(edition.Recognitions))
+	if !history && (scope.college == "" || scope.cohort == 0) {
+		return items
+	}
 	for _, rule := range edition.Recognitions {
 		if !scope.matches(rule) {
 			continue
 		}
 		historical := scope.cohort != 0 && rule.Cohort < scope.cohort
-		if historical && !history {
+		reference := historical && scope.policy != nil && scope.policy.Cohort == rule.Cohort &&
+			scope.policy.ReferenceThrough >= scope.cohort
+		if historical && !history && !reference {
 			continue
 		}
 		if rule.Clause.SourceURL == "" {
@@ -91,9 +101,10 @@ func recognitionItems(edition competition.Edition, scope recognitionScope, histo
 				}
 			}
 		}
-		items = append(items, recognitionItem{Recognition: rule, CompetitionID: edition.ID, CompetitionName: edition.Name, Historical: historical})
+		items = append(items, recognitionItem{Recognition: rule, CompetitionID: edition.ID, CompetitionName: edition.Name,
+			Historical: historical, Reference: reference})
 	}
-	if policy := scope.policy; policy != nil && policy.RewardSource != nil && (history || policy.Cohort == scope.cohort) {
+	if policy := scope.policy; policy != nil && policy.RewardSource != nil {
 		for _, rule := range policy.RewardRules {
 			if rule.CompetitionID != edition.CompetitionID {
 				continue
@@ -107,7 +118,8 @@ func recognitionItems(edition competition.Edition, scope recognitionScope, histo
 						Section: policy.RewardSource.Section + " · " + rule.Code,
 					},
 				},
-				CompetitionID: edition.ID, CompetitionName: edition.Name, Historical: policy.Cohort < scope.cohort,
+				CompetitionID: edition.ID, CompetitionName: edition.Name,
+				Historical: policy.Cohort < scope.cohort, Reference: policy.Cohort < scope.cohort,
 			})
 		}
 	}
@@ -185,6 +197,26 @@ func matchesRecognition(items []recognitionItem, status string) bool {
 	return slices.ContainsFunc(items, func(item recognitionItem) bool { return item.Status == status })
 }
 
-func listedRecognition(items []recognitionItem) bool {
-	return slices.ContainsFunc(items, func(item recognitionItem) bool { return item.Status == "listed" || item.Status == "applicable" })
+func recognitionStatus(items []recognitionItem) string {
+	status := ""
+	for _, item := range items {
+		switch item.Status {
+		case "listed", "applicable":
+			if !item.Reference {
+				return item.Status
+			}
+			if status == "" {
+				status = "reference"
+			}
+		case "excluded":
+			if !item.Reference {
+				status = "excluded"
+			}
+		}
+	}
+	return status
+}
+
+func listedRecognition(status string) bool {
+	return status == "listed" || status == "applicable" || status == "reference"
 }

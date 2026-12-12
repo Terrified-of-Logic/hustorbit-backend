@@ -63,6 +63,7 @@ func TestCompetitionListAndDetailContract(t *testing.T) {
 	}
 	assertErrorCode(t, call(t, handler, "GET", path, "", "", 401), "AUTH_REQUIRED")
 	assertErrorCode(t, call(t, handler, "GET", path+"?cursor=@", "", token, 400), "VALIDATION_FAILED")
+	assertErrorCode(t, call(t, handler, "GET", path+"?view=unknown", "", token, 400), "VALIDATION_FAILED")
 	list := bodyAs[listResponse](t, call(t, handler, "GET",
 		path+"?status=closed&teamMode=team&q=contest&grade=%E5%A4%A7%E4%BA%8C", "", token, 200))
 	if len(list.Groups) != 4 || list.Groups[3].Status != "closed" || len(list.Groups[3].Items) != 2 ||

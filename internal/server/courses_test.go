@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -100,6 +101,115 @@ func TestTrainingCourseEvaluationUsesCatalogNames(t *testing.T) {
 	call(t, handler, "POST", "/api/v1/courses/manual",
 		`{"id":"manual-large","name":"临床研究","term":"20261","credits":44,"category":"实践"}`, user.Token, 200)
 
+}
+
+func TestWikiMaterialSearchQuery(t *testing.T) {
+	longName := strings.Repeat("课", 31)
+	for _, tc := range []struct{ name, query string }{
+		{"微积分（B）", "微积分"},
+		{"微积分 (Ｂ)（上）", "微积分"},
+		{"微积分B2", "微积分"},
+		{"微积分（六）Calculus（Ⅵ）", "微积分"},
+		{"[工训]\n电子工艺基础", "电子工艺基础"},
+		{"C++程序设计", "C++程序设计"},
+		{"数据库系统", "数据库系统"},
+		{"  ", ""},
+		{longName, strings.Repeat("课", 30)},
+	} {
+		if got := newMaterialSearch(tc.name).query; got != tc.query {
+			t.Errorf("query for %q = %q, want %q", tc.name, got, tc.query)
+		}
+	}
+}
+
+func TestCourseMaterialsFuzzyWikiSearch(t *testing.T) {
+	const categoryID = "69d3a0cfd40f2133774f9b79"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		switch r.URL.Path {
+		case "/v1/me":
+			mockJSON(w, 200, `{"nickname":"课程源"}`)
+		case "/v1/me/courses/completed":
+			mockJSON(w, 200, `{"items":[{"name":"微积分（B）（上）","teacher":"李四","term":"20251"},{"name":"离散数学（A）","teacher":"张三","term":"20251"}]}`)
+		case "/v1/schedule/terms":
+			mockJSON(w, 200, `{"terms":[]}`)
+		case "/v1/wiki/categories":
+			if query.Get("parent") != "课程" {
+				t.Errorf("unexpected Wiki categories query: %s", r.URL.RawQuery)
+			}
+			if query.Get("q") == "离散数学" {
+				mockJSON(w, 200, `{"items":[]}`)
+				return
+			}
+			if query.Get("q") != "微积分" {
+				t.Errorf("unexpected Wiki categories query: %s", r.URL.RawQuery)
+			}
+			mockJSON(w, 200, `{"items":[
+				{"id":"6af71b4ead5cbfc91861b9b2","name":"微积分（D）"},
+				{"id":"`+categoryID+`","name":"微积分 (B)"}
+			]}`)
+		case "/v1/wiki/search":
+			if query.Get("q") == "离散数学" {
+				mockJSON(w, 200, `{"items":null,"has_more":false}`)
+				return
+			}
+			if query.Get("q") != "" || query.Get("category_id") != categoryID || query.Get("page_size") != "4" {
+				t.Errorf("unexpected Wiki query: %s", r.URL.RawQuery)
+				mockJSON(w, 200, `{"items":[],"has_more":false}`)
+				return
+			}
+			switch query.Get("page") {
+			case "1":
+				mockJSON(w, 200, `{"items":[
+					{"id":"notes","title":"课堂笔记","url":"https://wiki.hust.example/pages/notes","category":{"name":"微积分 (B)"},"updated_at":"2026-11-20T02:00:00Z"},
+					{"id":"same-semester","title":"大一微积分(B)（上）课堂笔记","url":"https://wiki.hust.example/pages/exam","updated_at":"2026-11-20T02:00:00Z"}
+				],"page":1,"page_size":4,"has_more":true}`)
+			case "2":
+				mockJSON(w, 200, `{"items":[
+					{"id":"exams","title":"历年试卷","url":"https://wiki.hust.example/pages/archive","updated_at":"2026-11-20T02:00:00Z"}
+				],"page":2,"page_size":4,"has_more":false}`)
+			default:
+				t.Errorf("unexpected Wiki page: %s", query.Get("page"))
+				mockJSON(w, 400, `{}`)
+			}
+		default:
+			t.Errorf("unexpected upstream call: %s", r.URL.Path)
+			mockJSON(w, 500, `{}`)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	_, handler := openBingyanServer(t, filepath.Join(t.TempDir(), "fuzzy-materials.db"), upstream.URL)
+	user := registerBingyanUser(t, handler, "资料模糊搜索")
+	call(t, handler, "POST", "/api/v1/bingyan/connect", `{"apiKey":"`+aliceKey+`"}`, user.Token, 200)
+	call(t, handler, "GET", "/api/v1/courses", "", user.Token, 200)
+	path := "/api/v1/courses/" + makeCourseRef("微积分（B）（上）", "李四", "").ID + "/materials?pageSize=4&page="
+	for _, tc := range []struct {
+		page    int
+		hasMore bool
+		ids     []string
+	}{
+		{1, true, []string{"same-semester", "notes"}},
+		{2, false, []string{"exams"}},
+	} {
+		data := bodyAs[struct {
+			Items    []materialItem
+			Page     int
+			PageSize int
+			HasMore  bool
+		}](t, call(t, handler, "GET", path+fmt.Sprint(tc.page), "", user.Token, 200))
+		ids := make([]string, 0, len(data.Items))
+		for _, item := range data.Items {
+			ids = append(ids, item.ID)
+		}
+		if data.Page != tc.page || data.PageSize != 4 || data.HasMore != tc.hasMore || !slices.Equal(ids, tc.ids) {
+			t.Fatalf("page %d: %+v", tc.page, data)
+		}
+	}
+	emptyPath := "/api/v1/courses/" + makeCourseRef("离散数学（A）", "张三", "").ID + "/materials"
+	empty := bodyAs[struct{ Items []materialItem }](t, call(t, handler, "GET", emptyPath, "", user.Token, 200))
+	if empty.Items == nil || len(empty.Items) != 0 {
+		t.Fatalf("expected an empty Wiki result, got %+v", empty)
+	}
 }
 
 func TestCoursesResourcesAndCreditConfirmation(t *testing.T) {
@@ -241,5 +351,47 @@ func TestCoursesResourcesAndCreditConfirmation(t *testing.T) {
 	call(t, handler, "POST", connect, `{"apiKey":"`+aliceKey+`"}`, alice.Token, 200)
 	if info := getCourses(alice.Token).Schedule[1].Credits; info.Value == nil || *info.Value != 3 || strings.TrimSpace(info.Source) != "catalog" {
 		t.Fatal("reconnecting lost the student's explicit credit confirmation")
+	}
+}
+
+func TestPublicElectiveCreditsNeedConfirmation(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/me":
+			mockJSON(w, 200, `{"nickname":"课程源"}`)
+		case "/v1/schedule/terms":
+			mockJSON(w, 200, `{"terms":[{"id":"20261","name":"秋季","start_date":"2026-09-01","end_date":"2027-01-18","weeks":18,"current":true}]}`)
+		case "/v1/schedule/terms/20261":
+			mockJSON(w, 200, `{"id":"20261","name":"秋季","start_date":"2026-09-01","end_date":"2027-01-18","weeks":18,"current":true,
+				"courses":[{"name":"《四书》导读（思政）","custom":false,"lessons":[{"teacher":"李老师"}]}]}`)
+		case "/v1/me/courses/completed":
+			mockJSON(w, 200, `{"items":[{"name":"重名公选课","teacher":"张老师","term":"20251","type":"pe","matched":true}]}`)
+		case "/v1/courses/detail":
+			if r.URL.Query().Get("name") == "《四书》导读（思政）" {
+				mockJSON(w, 200, `{"name":"《四书》导读（思政）","teacher":"李老师","credit":2}`)
+			} else {
+				mockJSON(w, 200, `{"name":"重名公选课","teacher":"其他教师","credit":3}`)
+			}
+		default:
+			t.Errorf("unexpected upstream call: %s", r.URL.Path)
+			mockJSON(w, 500, `{}`)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	_, handler := openBingyanServer(t, filepath.Join(t.TempDir(), "elective.db"), upstream.URL)
+	user := registerBingyanUser(t, handler, "公选课学分")
+	call(t, handler, "POST", "/api/v1/bingyan/connect", `{"apiKey":"`+aliceKey+`"}`, user.Token, 200)
+	getCourses := func() coursesResponse {
+		return bodyAs[coursesResponse](t, call(t, handler, "GET", "/api/v1/courses", "", user.Token, 200))
+	}
+	feed := getCourses()
+	elective := feed.Schedule[0]
+	if elective.Type != "pe" || elective.Credits.Status != "candidate" || elective.Credits.Source != "catalog" ||
+		elective.Credits.Value == nil || *elective.Credits.Value != 2 || feed.Completed[0].Credits.Status != "missing" {
+		t.Fatalf("unexpected course credit result: %+v", feed)
+	}
+	call(t, handler, "POST", "/api/v1/courses/"+elective.ID+"/credits/confirm", `{"source":"catalog","value":2}`, user.Token, 200)
+	if credit := getCourses().Schedule[0].Credits; credit.Status != "confirmed" || credit.Value == nil || *credit.Value != 2 {
+		t.Fatalf("confirmation was not preserved: %+v", credit)
 	}
 }

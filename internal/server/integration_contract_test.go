@@ -80,7 +80,13 @@ func TestPolicyReferenceUsesOriginalCohortAndYieldsToOfficialPolicy(t *testing.T
 		PublicationStatus: "published", VerifiedOn: "2026-12-11",
 		Sources: []competition.Source{{ID: "notice", Title: "竞赛通知", Publisher: "主办方", URL: "https://example.edu/contest"}},
 	}
-	if _, err := db.ImportCompetitions(t.Context(), []competition.Edition{edition}, ""); err != nil {
+	listed := edition
+	listed.ID, listed.CompetitionID = "listed-2026", "listed"
+	listed.Recognitions = []competition.Recognition{{
+		ID: "major-rule", College: college, Majors: []string{"计算机科学与技术"}, Cohort: 2027, Status: "listed",
+		Clause: competition.RecognitionClause{SourceID: "notice", Section: "专业加分表"},
+	}}
+	if _, err := db.ImportCompetitions(t.Context(), []competition.Edition{edition, listed}, ""); err != nil {
 		t.Fatal(err)
 	}
 	token := plannerToken(t, handler, "推免参考验证")
@@ -96,6 +102,16 @@ func TestPolicyReferenceUsesOriginalCohortAndYieldsToOfficialPolicy(t *testing.T
 	}
 	const recommendations = "/api/v1/recommendation"
 	const detail = "/api/v1/competitions/sample-2026/recognitions"
+	list := func(cohort string) []competitionItem {
+		t.Helper()
+		params := url.Values{"college": {college}, "major": {"计算机科学与技术"}, "cohort": {cohort}}
+		groups := bodyAs[struct{ Groups []competitionGroup }](t, call(t, handler, "GET", "/api/v1/competitions?"+params.Encode(), "", token, 200)).Groups
+		var items []competitionItem
+		for _, group := range groups {
+			items = append(items, group.Items...)
+		}
+		return items
+	}
 	for _, cohort := range []string{"2027", "2028", "2029", "2030"} {
 		rules := read(recommendations, college, cohort)
 		if len(rules.Policies) != 1 || rules.Policies[0].Cohort != 2027 || len(rules.Policies[0].RewardRules) != 1 ||
@@ -103,8 +119,17 @@ func TestPolicyReferenceUsesOriginalCohortAndYieldsToOfficialPolicy(t *testing.T
 			t.Fatalf("unexpected %s recommendation: %+v", cohort, rules)
 		}
 		items := read(detail, college, cohort).Items
-		if len(items) != 1 || items[0].Historical != (cohort != "2027") || items[0].Cohort != 2027 || items[0].Clause.SourceURL != source.SourceURL {
+		if len(items) != 1 || items[0].Reference != (cohort != "2027") || items[0].Historical != (cohort != "2027") || items[0].Cohort != 2027 || items[0].Clause.SourceURL != source.SourceURL {
 			t.Fatalf("unexpected %s competition rewards: %+v", cohort, items)
+		}
+		competitions := list(cohort)
+		if len(competitions) != 2 {
+			t.Fatalf("unexpected %s recognized competitions: %+v", cohort, competitions)
+		}
+		for _, item := range competitions {
+			if !item.Recognized || item.RecognitionReference != (cohort != "2027") {
+				t.Fatalf("unexpected %s recognized competition: %+v", cohort, item)
+			}
 		}
 	}
 	if rules := read(recommendations, college, "2031"); len(rules.Policies) != 0 || len(rules.HistoricalPolicies) != 2 {
@@ -125,6 +150,9 @@ func TestPolicyReferenceUsesOriginalCohortAndYieldsToOfficialPolicy(t *testing.T
 	}
 	if items := read(detail, college, "2029").Items; len(items) != 0 {
 		t.Fatalf("older award table overrode same-year policy: %+v", items)
+	}
+	if items := list("2029"); len(items) != 0 {
+		t.Fatalf("default list used an outdated award table: %+v", items)
 	}
 }
 

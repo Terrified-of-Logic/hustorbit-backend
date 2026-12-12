@@ -86,7 +86,8 @@ func scanCandidate(row interface{ Scan(...any) error }) (ProfileCandidate, error
 func (s *Store) ProfileClarifications(ctx context.Context, userID int64) ([]ProfileClarification, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT q.id, q.question, q.fields, q.created_at, j.message_id
 		FROM profile_clarifications q JOIN profile_extraction_jobs j ON j.id = q.job_id JOIN ai_consent a USING (user_id)
-		WHERE j.user_id = ? AND a.extract_profile = 1 ORDER BY q.created_at DESC, q.id`, userID)
+		WHERE j.user_id = ? AND a.extract_profile = 1 AND q.resolved_at IS NULL AND json_array_length(q.fields) = 1
+		ORDER BY q.created_at DESC, q.id`, userID)
 	if err != nil {
 		return nil, err
 	}

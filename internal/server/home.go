@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -83,6 +82,13 @@ func (a *api) home(c *gin.Context) {
 		return strings.Compare(date(left), date(right))
 	})
 	cards := []homeCard{}
+	if scope.complete() {
+		scope.policy, err = a.store.ApplicablePolicy(ctx, scope.college, scope.cohort)
+		if err != nil {
+			a.fail(c, err)
+			return
+		}
+	}
 	scored, err := a.newRanking(ctx, user.ID, profile, scope, now)
 	if err != nil {
 		a.fail(c, err)
@@ -91,13 +97,17 @@ func (a *api) home(c *gin.Context) {
 	for _, edition := range editions {
 		item, ok := toCompetitionItem(edition.Edition, now)
 		id := "competition:" + edition.ID
-		if !ok || item.Status != "open" || hidden[id] {
+		if !scope.complete() || !ok || item.Status != "open" || hidden[id] {
+			continue
+		}
+		status := recognitionStatus(recognitionItems(edition.Edition, scope, false))
+		if !listedRecognition(status) {
 			continue
 		}
 		reason, unknowns := "当前可报名", []string(nil)
 		var fit *int
 		if scored.personalized {
-			ranked := scored.apply(edition.Edition, &item, now)
+			ranked := scored.apply(edition.Edition, &item, status, now)
 			if !ranked.Eligible {
 				continue
 			}
@@ -210,19 +220,14 @@ func (a *api) homeMaterials(ctx context.Context, binding store.BingyanBinding, t
 		}
 		seen[name] = true
 		searched++
-		query := url.Values{"q": {name}, "page_size": {"5"}}
-		value, err := a.bingyan.Fetch(ctx, binding, bingyan.WikiSearch, "", query.Encode())
+		search := newMaterialSearch(name)
+		found, _, err := a.lookupCourseMaterials(ctx, binding, search, 1, 5)
 		if err != nil {
 			continue
 		}
-		found, err := decodeBingyan[bingyan.Page[bingyan.Material]](value)
-		if err != nil {
-			continue
-		}
-		slices.SortStableFunc(found.Items, func(left, right bingyan.Material) int { return materialMatch(name, right) - materialMatch(name, left) })
 		for _, material := range found.Items {
 			id := "material:" + material.ID
-			if hidden[id] || seen[id] || material.ID == "" || !isWebURL(material.URL) || materialMatch(name, material) == 0 {
+			if hidden[id] || seen[id] || material.ID == "" || !isWebURL(material.URL) || search.match(material) == 0 {
 				continue
 			}
 			seen[id] = true

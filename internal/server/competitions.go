@@ -21,7 +21,8 @@ var editionYearPattern = regexp.MustCompile(`(?:19|20)[0-9]{2}`)
 var cursorIDPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 type competitionItem struct {
-	Recognized bool `json:"recognized,omitempty"`
+	Recognized           bool `json:"recognized,omitempty"`
+	RecognitionReference bool `json:"recognitionReference,omitempty"`
 	// Eligible, Fit, Reason and Unknowns come from the shared ranking and are
 	// only present when personalization is on.
 	Eligible             *bool    `json:"eligible,omitempty"`
@@ -98,6 +99,12 @@ func (a *api) listCompetitions(c *gin.Context) {
 	keyword := strings.ToLower(strings.TrimSpace(c.Query("q")))
 	direction, gradeFilter := c.Query("direction"), c.Query("grade")
 	level, team, recognition := c.Query("level"), c.Query("teamMode"), c.Query("recognition")
+	view := c.Query("view")
+	if view != "" && view != "recognized" && view != "all" {
+		validationError(c, "view", "赛事范围不合法")
+		return
+	}
+	recognizedOnly := view == "recognized" || (view == "" && recognition == "" && scope.college != "" && scope.major != "")
 
 	type entry struct {
 		item  competitionItem
@@ -108,12 +115,11 @@ func (a *api) listCompetitions(c *gin.Context) {
 	entries := []entry{}
 	for _, edition := range editions {
 		item, visible := toCompetitionItem(edition.Edition, now)
-		rules := []recognitionItem{}
-		if scope.college != "" && scope.cohort != 0 {
-			rules = recognitionItems(edition.Edition, scope, false)
-		}
-		item.Recognized = listedRecognition(rules)
-		if !visible || (level != "" && item.Level != level) ||
+		rules := recognitionItems(edition.Edition, scope, false)
+		ruleStatus := recognitionStatus(rules)
+		item.Recognized = listedRecognition(ruleStatus)
+		item.RecognitionReference = ruleStatus == "reference"
+		if !visible || (recognizedOnly && (!scope.complete() || !item.Recognized)) || (level != "" && item.Level != level) ||
 			(team != "" && (!item.TeamModeKnown || item.TeamMode != team)) ||
 			(direction != "" && !slices.Contains(item.Direction, direction)) ||
 			(gradeFilter != "" && !slices.Contains(item.EligibleGrades, gradeFilter)) ||
@@ -126,7 +132,7 @@ func (a *api) listCompetitions(c *gin.Context) {
 		}
 		fit := 0
 		if scored.personalized {
-			ranked := scored.apply(edition.Edition, &item, now)
+			ranked := scored.apply(edition.Edition, &item, ruleStatus, now)
 			fit = ranked.Fit
 			if !ranked.Eligible {
 				// Ineligible competitions stay visible for comparison, after the ones the student can enter.
@@ -322,7 +328,10 @@ func (a *api) getCompetition(c *gin.Context) {
 			a.fail(c, err)
 			return
 		}
-		scored.apply(record.Edition, &item, now)
+		status := recognitionStatus(recognitionItems(record.Edition, scored.scope, false))
+		item.Recognized = listedRecognition(status)
+		item.RecognitionReference = status == "reference"
+		scored.apply(record.Edition, &item, status, now)
 		c.JSON(http.StatusOK, struct {
 			competitionItem
 			Description string              `json:"description"`

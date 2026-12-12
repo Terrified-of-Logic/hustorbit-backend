@@ -15,6 +15,7 @@ import (
 
 	"hustorbit-backend/internal/bingyan"
 	"hustorbit-backend/internal/store"
+	"hustorbit-backend/internal/textmatch"
 )
 
 type courseTerm struct {
@@ -157,16 +158,34 @@ func (a *api) loadCourses(ctx context.Context, binding store.BingyanBinding, req
 	if err != nil {
 		return response, err
 	}
-	for i := range response.Schedule {
-		item := &response.Schedule[i]
-		item.Credits = creditInfo{Status: "missing"}
-		if item.Custom == nil || !*item.Custom {
-			item.Credits = credits.resolve([]store.CourseRef{item.ref()}, nil).info
+	catalog := make(map[string]*creditCandidate)
+	catalogCtx, cancelCatalog := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelCatalog()
+	for _, items := range [][]courseItem{response.Schedule, response.Completed} {
+		for i := range items {
+			item := &items[i]
+			item.Credits = creditInfo{Status: "missing"}
+			if item.Custom != nil && *item.Custom {
+				continue
+			}
+			// The timetable omits the course type. Only use a verified alias or a type supplied by Bingyan.
+			if item.Type == "" && textmatch.Normalize(item.Name) == textmatch.Normalize("《四书》导读（思政）") {
+				item.Type = "pe"
+			}
+			refs := []store.CourseRef{item.ref()}
+			resolved := credits.resolve(refs, nil)
+			if resolved.info.Status == "missing" && item.Type == "pe" {
+				value, checked := catalog[item.ID]
+				if !checked && len(catalog) < 4 && catalogCtx.Err() == nil {
+					value, _ = a.catalogCredit(catalogCtx, binding, item.ref())
+					catalog[item.ID] = value
+				}
+				if value != nil {
+					resolved = credits.resolve(refs, value)
+				}
+			}
+			item.Credits = resolved.info
 		}
-	}
-	for i := range response.Completed {
-		item := &response.Completed[i]
-		item.Credits = credits.resolve([]store.CourseRef{item.ref()}, nil).info
 	}
 	latest, err := a.store.BingyanBinding(ctx, binding.UserID)
 	if err != nil {

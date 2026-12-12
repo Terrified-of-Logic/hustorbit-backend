@@ -45,14 +45,20 @@ func TestHomeCompetitionFit(t *testing.T) {
 	now := time.Now().In(beijing)
 	all := []string{"大一", "大二", "大三", "大四"}
 	editions := []competition.Edition{
-		fitEdition(now, "solo-contest-2026", []string{"超算"}, "individual", all, false),
-		fitEdition(now, "team-contest-2026", []string{"超算"}, "team", all, false),
-		fitEdition(now, "hpc-contest-2026", []string{"高性能计算"}, "team", all, false),
+		fitEdition(now, "solo-contest-2026", []string{"超算"}, "individual", all, true),
+		fitEdition(now, "team-contest-2026", []string{"超算"}, "team", all, true),
+		fitEdition(now, "hpc-contest-2026", []string{"高性能计算"}, "team", all, true),
 		fitEdition(now, "recognized-contest-2026", []string{"超算"}, "team", all, true),
 		fitEdition(now, "unrelated-contest-2026", []string{"数学建模"}, "team", all, false),
 		fitEdition(now, "unknown-contest-2026", nil, "unknown", nil, false),
 		fitEdition(now, "senior-contest-2026", []string{"超算"}, "team", []string{"大三", "大四"}, false),
 	}
+	editions[3].Recognitions[0].Majors = []string{"物理学"}
+	editions[4].Recognitions = []competition.Recognition{{
+		ID: "other-major", College: pilotCollege, Majors: []string{"应用物理学"}, Cohort: 2027, Status: "listed",
+		Clause: competition.RecognitionClause{SourceID: "official", Section: "第二条"},
+	}}
+	editions[6].Recognitions = editions[0].Recognitions
 	if _, err := db.ImportCompetitions(t.Context(), editions, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -75,14 +81,15 @@ func TestHomeCompetitionFit(t *testing.T) {
 		}
 		return items
 	}
-	// Home shows the four best cards. An official grade mismatch is the only
-	// thing that removes a competition from the recommendations.
+	// Home only recommends recognized contests the student can enter.
 	first := byID()
 	if len(first) != 4 {
 		t.Fatalf("home should show the four best cards: %+v", first)
 	}
-	if _, shown := first["competition:senior-contest-2026"]; shown {
-		t.Fatal("a competition the student may not enter was recommended")
+	for _, id := range []string{"senior-contest-2026", "unrelated-contest-2026", "unknown-contest-2026"} {
+		if _, shown := first["competition:"+id]; shown {
+			t.Fatalf("out-of-scope contest was recommended: %s", id)
+		}
 	}
 	solo, team := first["competition:solo-contest-2026"], first["competition:team-contest-2026"]
 	hpc, recognized := first["competition:hpc-contest-2026"], first["competition:recognized-contest-2026"]
@@ -90,15 +97,15 @@ func TestHomeCompetitionFit(t *testing.T) {
 		t.Fatalf("personalized cards must carry a fit: %+v %+v %+v %+v", solo, team, hpc, recognized)
 	}
 	// HPC folds onto 超算, and the solo preference moves a team contest down.
-	if hpc.Reason != "匹配超算兴趣，但你偏好单人，这场需要组队" || *hpc.Fit != *team.Fit {
+	if hpc.Reason != "匹配超算兴趣，本院推免细则列明，获奖后按条件认定，但你偏好单人，这场需要组队" || *hpc.Fit != *team.Fit {
 		t.Fatalf("alias or team preference not applied: hpc=%+v team=%+v", hpc, team)
 	}
-	if solo.Reason != "匹配超算兴趣，个人参赛，符合你的偏好" || *solo.Fit <= *team.Fit {
+	if solo.Reason != "匹配超算兴趣，本院推免细则列明，获奖后按条件认定，个人参赛，符合你的偏好" || *solo.Fit <= *team.Fit {
 		t.Fatalf("solo contest did not outrank the team contest: %+v vs %+v", solo, team)
 	}
-	if recognized.Reason != "匹配超算兴趣，本院推免细则列明，计入推免认定，但你偏好单人，这场需要组队" ||
-		*recognized.Fit <= *team.Fit {
-		t.Fatalf("recognition did not raise the fit: %+v", recognized)
+	if recognized.Reason != "匹配超算兴趣，本院推免细则列明，获奖后按条件认定，但你偏好单人，这场需要组队" ||
+		*recognized.Fit != *team.Fit {
+		t.Fatalf("recognized contest did not carry conditional award wording: %+v", recognized)
 	}
 	order := cards()
 	for i := 1; i < len(order); i++ {
@@ -110,15 +117,14 @@ func TestHomeCompetitionFit(t *testing.T) {
 	// The recommendation intent reweights recognition: it matters less once the student opts out.
 	call(t, handler, "PUT", "/api/v1/profile", profile("false"), token, 200)
 	off := byID()
-	if offRecognized, offTeam := off["competition:recognized-contest-2026"], off["competition:team-contest-2026"]; offRecognized.Fit == nil ||
-		offTeam.Fit == nil || *offRecognized.Fit-*offTeam.Fit >= *recognized.Fit-*team.Fit {
-		t.Fatalf("recommendation intent did not reweight recognition: %+v vs %+v", offRecognized, offTeam)
+	if offRecognized := off["competition:recognized-contest-2026"]; offRecognized.Fit == nil || *offRecognized.Fit >= *recognized.Fit {
+		t.Fatalf("recommendation intent did not reweight recognition: %+v vs %+v", offRecognized, recognized)
 	}
 
 	call(t, handler, "PUT", "/api/v1/profile/personalization", `{"enabled":false}`, token, 204)
 	plain := cards()
 	if len(plain) != 4 {
-		t.Fatalf("personalization off dropped cards: %+v", plain)
+		t.Fatalf("personalization off returned unexpected cards: %+v", plain)
 	}
 	for _, card := range plain {
 		if card.Fit != nil || card.Reason != "当前可报名" || card.Unknowns != nil {
@@ -132,7 +138,7 @@ func TestCompetitionListRanksWithSharedRules(t *testing.T) {
 	now := time.Now().In(beijing)
 	all := []string{"大一", "大二", "大三", "大四"}
 	editions := []competition.Edition{
-		fitEdition(now, "solo-contest-2026", []string{"超算"}, "individual", all, false),
+		fitEdition(now, "solo-contest-2026", []string{"超算"}, "individual", all, true),
 		fitEdition(now, "team-contest-2026", []string{"超算"}, "team", all, false),
 		fitEdition(now, "unrelated-contest-2026", []string{"数学建模"}, "team", all, false),
 		fitEdition(now, "unknown-contest-2026", nil, "unknown", nil, false),
@@ -153,21 +159,24 @@ func TestCompetitionListRanksWithSharedRules(t *testing.T) {
 		Reason   string   `json:"reason"`
 		Unknowns []string `json:"unknowns"`
 	}
-	items := func() []listed {
+	items := func(query string) []listed {
 		t.Helper()
-		response := bodyAs[struct{ Groups []struct{ Items []listed } }](t, call(t, handler, "GET", "/api/v1/competitions", "", token, 200))
+		response := bodyAs[struct{ Groups []struct{ Items []listed } }](t, call(t, handler, "GET", "/api/v1/competitions"+query, "", token, 200))
 		flat := []listed{}
 		for _, group := range response.Groups {
 			flat = append(flat, group.Items...)
 		}
 		return flat
 	}
-	// Nothing is filtered out: the ineligible competition stays visible and is flagged.
-	if got := items(); len(got) != len(editions) {
+	if got := items(""); len(got) != 1 || got[0].ID != "solo-contest-2026" {
+		t.Fatalf("default list should contain the recognized contest only: %+v", got)
+	}
+	// The full catalog stays searchable, including flagged, ineligible entries.
+	if got := items("?view=all"); len(got) != len(editions) {
 		t.Fatalf("list dropped competitions: %+v", got)
 	}
 	byID := map[string]listed{}
-	for _, item := range items() {
+	for _, item := range items("?view=all") {
 		byID[item.ID] = item
 	}
 	if senior := byID["senior-contest-2026"]; senior.Eligible == nil || *senior.Eligible || senior.Fit == nil ||
@@ -180,10 +189,10 @@ func TestCompetitionListRanksWithSharedRules(t *testing.T) {
 		t.Fatalf("unverified catalog data was not reported as unknown: %+v", unknown)
 	}
 	if solo, team := byID["solo-contest-2026"], byID["team-contest-2026"]; solo.Fit == nil || team.Fit == nil ||
-		*solo.Fit <= *team.Fit || solo.Reason != "匹配超算兴趣，个人参赛，符合你的偏好" {
+		*solo.Fit <= *team.Fit || solo.Reason != "匹配超算兴趣，本院推免细则列明，获奖后按条件认定，个人参赛，符合你的偏好" {
 		t.Fatalf("team preference did not order the list: solo=%+v team=%+v", solo, team)
 	}
-	order := items()
+	order := items("?view=all")
 	if order[len(order)-1].ID != "senior-contest-2026" {
 		t.Fatalf("ineligible competition must rank last: %+v", order)
 	}
@@ -194,7 +203,7 @@ func TestCompetitionListRanksWithSharedRules(t *testing.T) {
 	}
 
 	call(t, handler, "PUT", "/api/v1/profile/personalization", `{"enabled":false}`, token, 204)
-	for _, item := range items() {
+	for _, item := range items("?view=all") {
 		if item.Fit != nil || item.Eligible != nil || item.Reason != "" || item.Unknowns != nil {
 			t.Fatalf("personalization off leaked ranking fields: %+v", item)
 		}
@@ -209,7 +218,8 @@ func TestSharedRankingRules(t *testing.T) {
 	if recommend.Topic("HPC") != "超算" || recommend.Topic("高性能计算") != "超算" || recommend.Similarity("HPC", "超算") != 1 {
 		t.Fatal("HPC aliases were not folded onto one label")
 	}
-	if recommend.Similarity("算法", "物理") != 0 || recommend.Similarity("算", "算法") != 0 {
+	if recommend.Similarity("算法", "物理") != 0 || recommend.Similarity("算", "算法") != 0 ||
+		recommend.Similarity("设计", "程序设计") != 0 || recommend.Similarity("建模", "数学建模") != 0 {
 		t.Fatal("unrelated labels matched")
 	}
 	intent, hours, weeks, days := true, 8.0, 6, 60
@@ -226,17 +236,14 @@ func TestSharedRankingRules(t *testing.T) {
 	}
 	unverified := recommend.Rank(recommend.Student{Grade: "大二"},
 		recommend.Competition{Topics: []string{"超算"}, EligibleGrades: []string{"大一", "大二"}, TeamMode: "unknown"})
-	for _, want := range []string{"画像未填写：兴趣", "画像未填写：推免意向", "画像未填写：每周投入",
-		"组队方式待核实", "建议备赛时长待核实", "本院推免认定待核实"} {
-		if !contains(unverified.Unknowns, want) {
-			t.Fatalf("missing unknown %q in %+v", want, unverified.Unknowns)
-		}
+	if len(unverified.Unknowns) != 1 || unverified.Unknowns[0] != "组队方式待核实" {
+		t.Fatalf("optional preferences should not appear as missing contest facts: %+v", unverified.Unknowns)
 	}
-	// An unverified team mode replaces the preference question; a known mode with
-	// no preference asks for the preference instead.
-	noPreference := recommend.Rank(recommend.Student{Grade: "大二", Interests: []string{"超算"}},
-		recommend.Competition{Topics: []string{"超算"}, EligibleGrades: []string{"大一", "大二"}, TeamMode: "team"})
-	if !contains(noPreference.Unknowns, "画像未填写：组队偏好") || contains(noPreference.Unknowns, "组队方式待核实") {
-		t.Fatalf("team preference was not asked for: %+v", noPreference.Unknowns)
+	wrongInterest := recommend.Rank(recommend.Student{Interests: []string{"设计"}},
+		recommend.Competition{Topics: []string{"程序设计"}})
+	rightInterest := recommend.Rank(recommend.Student{Interests: []string{"程序设计"}},
+		recommend.Competition{Topics: []string{"程序设计"}})
+	if wrongInterest.Reason != "" || rightInterest.Reason != "匹配程序设计兴趣" || wrongInterest.Fit >= rightInterest.Fit {
+		t.Fatalf("partial interest match influenced ranking: %+v vs %+v", wrongInterest, rightInterest)
 	}
 }

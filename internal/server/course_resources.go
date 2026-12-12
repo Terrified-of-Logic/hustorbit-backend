@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/text/unicode/norm"
 
 	"hustorbit-backend/internal/bingyan"
 	"hustorbit-backend/internal/store"
@@ -43,26 +45,17 @@ func (a *api) courseMaterials(c *gin.Context) {
 	if !ok {
 		return
 	}
-	name := refs[0].Name
-	query := url.Values{"q": {name}, "page": {strconv.Itoa(page)}, "page_size": {strconv.Itoa(size)}}
-	result, err := a.bingyan.Fetch(c.Request.Context(), binding, bingyan.WikiSearch, "", query.Encode())
+	search := newMaterialSearch(refs[0].Name)
+	data, result, err := a.lookupCourseMaterials(c.Request.Context(), binding, search, page, size)
 	copyBingyanHeaders(c, result.Headers)
 	if err != nil {
 		a.bingyanError(c, err)
 		return
 	}
-	data, err := decodeBingyan[bingyan.Page[bingyan.Material]](result)
-	if err != nil || data.Items == nil {
-		a.bingyanError(c, invalidBingyanResponse())
-		return
-	}
-	slices.SortStableFunc(data.Items, func(left, right bingyan.Material) int {
-		return materialMatch(name, right) - materialMatch(name, left)
-	})
 	items := make([]materialItem, 0, len(data.Items))
 	for _, material := range data.Items {
 		updatedAt, err := time.Parse(time.RFC3339, material.UpdatedAt)
-		if err != nil || strings.TrimSpace(material.ID) == "" || !isWebURL(material.URL) {
+		if err != nil {
 			continue
 		}
 		items = append(items, materialItem{
@@ -82,21 +75,149 @@ func isWebURL(value string) bool {
 		parsed.Hostname() != "" && parsed.User == nil
 }
 
-func materialMatch(name string, item bingyan.Material) int {
-	normalized := textmatch.Normalize(name)
-	if textmatch.Normalize(item.Category.Name) == normalized ||
-		slices.ContainsFunc(item.Category.Aliases, func(value string) bool {
-			return textmatch.Normalize(value) == normalized
-		}) {
-		return 3
+type materialSearch struct {
+	query string
+	keys  []string
+}
+
+var (
+	materialCourseQualifier = regexp.MustCompile(`\s*(?:\([^()]*\)|\[[^\[\]]*\]|【[^【】]*】)$`)
+	materialCourseEdition   = regexp.MustCompile(`(\p{Han})[\s-]*(?:[A-Za-z][0-9]?|[IVXLCDMivxlcdm]{2,5}|[0-9]{1,2})$`)
+	materialCourseEnglish   = regexp.MustCompile(`(?i)\)\s*[a-z][a-z ]{2,}(?:\([ivxlcdm0-9]+\))?$`)
+	wikiCategoryID          = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
+	materialNameBrackets    = strings.NewReplacer("(", "", ")", "", "[", "", "]", "", "【", "", "】", "")
+)
+
+func materialNameKey(name string) string {
+	return materialNameBrackets.Replace(textmatch.Normalize(name))
+}
+
+func newMaterialSearch(name string) materialSearch {
+	title := catalogCourseName(norm.NFKC.String(name))
+	// Catalog titles can append an English translation after a parenthesized edition.
+	title = materialCourseEnglish.ReplaceAllString(title, ")")
+	search := materialSearch{}
+	for {
+		if key := materialNameKey(title); key != "" && !slices.Contains(search.keys, key) {
+			search.keys = append(search.keys, key)
+		}
+		shorter := materialCourseQualifier.ReplaceAllString(title, "")
+		if shorter == title {
+			shorter = materialCourseEdition.ReplaceAllString(title, "$1")
+		}
+		if shorter == title || materialNameKey(shorter) == "" {
+			break
+		}
+		title = shorter
 	}
-	if slices.ContainsFunc(item.Tags, func(value string) bool { return textmatch.Normalize(value) == normalized }) {
-		return 2
+
+	// Wiki search treats q as an ordered subsequence with at most 30 non-space characters.
+	query := []rune(strings.Join(strings.Fields(title), ""))
+	search.query = string(query[:min(30, len(query))])
+	return search
+}
+
+func (search materialSearch) match(item bingyan.Material) int {
+	category := item.Category
+	title := materialNameKey(item.Title)
+	has := func(values []string, key string) bool {
+		return slices.ContainsFunc(values, func(value string) bool { return materialNameKey(value) == key })
 	}
-	if strings.Contains(textmatch.Normalize(item.Title), normalized) {
-		return 1
+	for index, key := range search.keys {
+		bonus := (len(search.keys) - index - 1) * 3
+		switch {
+		case materialNameKey(category.Name) == key || has(category.Aliases, key):
+			return bonus + 3
+		case has(item.Tags, key):
+			return bonus + 2
+		case strings.Contains(title, key):
+			return bonus + 1
+		}
 	}
 	return 0
+}
+
+func (a *api) lookupCourseMaterials(ctx context.Context, binding store.BingyanBinding, search materialSearch, page, size int) (bingyan.Page[bingyan.Material], bingyan.Result, error) {
+	if search.query == "" {
+		return bingyan.Page[bingyan.Material]{}, bingyan.Result{}, nil
+	}
+	// Search by the matching course category when the timetable adds edition or semester suffixes.
+	// The keyword search only indexes material titles, descriptions, and tags.
+	categoryID, err := a.wikiMaterialCategory(ctx, binding, search)
+	var expired *bingyan.Expired
+	if errors.As(err, &expired) {
+		return bingyan.Page[bingyan.Material]{}, bingyan.Result{}, err
+	}
+	fetch := func(key, value string, page int) (bingyan.Page[bingyan.Material], bingyan.Result, error) {
+		query := url.Values{key: {value}, "page": {strconv.Itoa(page)}, "page_size": {strconv.Itoa(size)}}
+		result, err := a.bingyan.Fetch(ctx, binding, bingyan.WikiSearch, "", query.Encode())
+		if err != nil {
+			return bingyan.Page[bingyan.Material]{}, result, err
+		}
+		data, err := decodeBingyan[bingyan.Page[bingyan.Material]](result)
+		return data, result, err
+	}
+	var data bingyan.Page[bingyan.Material]
+	var result bingyan.Result
+	if categoryID != "" {
+		// Use the same query on every page, including when the category has no files.
+		data, result, err = fetch("category_id", categoryID, 1)
+		if err != nil {
+			return data, result, err
+		}
+		if len(data.Items) == 0 && !data.HasMore {
+			categoryID = ""
+		} else if page > 1 {
+			data, result, err = fetch("category_id", categoryID, page)
+		}
+	}
+	if categoryID == "" {
+		data, result, err = fetch("q", search.query, page)
+	}
+	if err != nil {
+		return data, result, err
+	}
+	// Some empty upstream pages are serialized as null. Keep pagination metadata
+	// and skip unusable rows before choosing material for the list or the dashboard.
+	data.Items = slices.DeleteFunc(data.Items, func(item bingyan.Material) bool {
+		return strings.TrimSpace(item.ID) == "" || !isWebURL(item.URL)
+	})
+	slices.SortStableFunc(data.Items, func(left, right bingyan.Material) int {
+		return search.match(right) - search.match(left)
+	})
+	return data, result, nil
+}
+
+func (a *api) wikiMaterialCategory(ctx context.Context, binding store.BingyanBinding, search materialSearch) (string, error) {
+	if len(search.keys) < 2 {
+		return "", nil
+	}
+	query := url.Values{"parent": {"课程"}, "q": {search.query}, "page_size": {"20"}}
+	result, err := a.bingyan.Fetch(ctx, binding, bingyan.WikiCategories, "", query.Encode())
+	if err != nil {
+		return "", err
+	}
+	categories, err := decodeBingyan[bingyan.Page[bingyan.WikiCategory]](result)
+	if err != nil {
+		return "", err
+	}
+	for _, key := range search.keys {
+		id := ""
+		for _, category := range categories.Items {
+			if !wikiCategoryID.MatchString(category.ID) || (materialNameKey(category.Name) != key &&
+				!slices.ContainsFunc(category.Aliases, func(alias string) bool { return materialNameKey(alias) == key })) {
+				continue
+			}
+			if id != "" && id != category.ID {
+				return "", nil
+			}
+			id = category.ID
+		}
+		if id != "" {
+			return id, nil
+		}
+	}
+	return "", nil
 }
 
 type evaluationReview struct {

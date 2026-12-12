@@ -321,16 +321,23 @@ func (a *api) courseCreditInputs(c *gin.Context, binding store.BingyanBinding, r
 	if err != nil || !includeCatalog {
 		return data, nil, err
 	}
-	detail, _, err := a.fetchCourseDetail(c.Request.Context(), binding, refs[0])
+	candidate, err := a.catalogCredit(c.Request.Context(), binding, refs[0])
+	return data, candidate, err
+}
+
+func (a *api) catalogCredit(ctx context.Context, binding store.BingyanBinding, ref store.CourseRef) (*creditCandidate, error) {
+	detail, _, err := a.fetchCourseDetail(ctx, binding, ref)
 	var issue *bingyan.Issue
 	if errors.As(err, &issue) {
 		// The catalog is supplementary; verified local evidence remains available.
-		return data, nil, nil
+		return nil, nil
 	}
-	if err != nil || detail.Credit == nil || !validCredits(*detail.Credit) {
-		return data, nil, err
+	if err != nil || detail.Credit == nil || !validCredits(*detail.Credit) ||
+		textmatch.Normalize(detail.Name) != textmatch.Normalize(catalogCourseName(ref.Name)) ||
+		(ref.Teacher != "" && textmatch.Normalize(detail.Teacher) != textmatch.Normalize(ref.Teacher)) {
+		return nil, err
 	}
-	return data, &creditCandidate{Value: *detail.Credit, Source: "catalog", Basis: "冰岩课程详情提供的参考学分"}, nil
+	return &creditCandidate{Value: *detail.Credit, Source: "catalog", Basis: "冰岩课程详情提供的参考学分"}, nil
 }
 
 func (a *api) resetCourseCredit(c *gin.Context) {

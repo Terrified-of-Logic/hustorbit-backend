@@ -44,10 +44,11 @@ func (e *upstreamError) Error() string {
 func (e *upstreamError) Unwrap() error { return ErrUpstream }
 
 type Service struct {
-	endpoint string
-	key      string
-	client   http.Client
-	slots    chan struct{}
+	endpoint     string
+	key          string
+	client       http.Client
+	slots        chan struct{}
+	profileSlots chan struct{}
 }
 
 func New(key, endpoint string) (*Service, error) {
@@ -62,7 +63,7 @@ func New(key, endpoint string) (*Service, error) {
 		(parsed.Scheme != "https" && !(parsed.Scheme == "http" && net.ParseIP(parsed.Hostname()).IsLoopback())) {
 		return nil, errors.New("AI endpoint must be an HTTPS URL or a loopback HTTP URL without credentials, query or fragment")
 	}
-	return &Service{endpoint: endpoint, key: key, slots: make(chan struct{}, 2), client: http.Client{
+	return &Service{endpoint: endpoint, key: key, slots: make(chan struct{}, 2), profileSlots: make(chan struct{}, 1), client: http.Client{
 		Timeout: Timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -153,6 +154,7 @@ func (s *Service) Run(ctx context.Context, session, system, prompt string, histo
 	const maxRounds, maxTools = 4, 24
 	toolCalls := 0
 	retryAvailable := true
+	markupRetryAvailable := true
 	for round := range maxRounds {
 		// Reserve the last round for an answer, even if the model would keep searching.
 		final := round == maxRounds-1 || toolCalls >= maxTools
@@ -160,6 +162,20 @@ func (s *Service) Run(ctx context.Context, session, system, prompt string, histo
 		reply, err := s.completeChat(ctx, session, conversation, defs, options, checkConsent, &retryAvailable)
 		if err != nil {
 			return Answer{}, err
+		}
+		reply, valid := recoverToolMarkup(reply)
+		if !valid && !final && markupRetryAvailable {
+			markupRetryAvailable = false
+			corrected := append([]message(nil), conversation...)
+			corrected[0].Content += " 上一条回复的工具调用格式无效。需要工具时使用 API 的结构化调用，最终回复只写给用户看的内容。"
+			reply, err = s.completeChat(ctx, session, corrected, defs, options, checkConsent, &retryAvailable)
+			if err != nil {
+				return Answer{}, err
+			}
+			reply, valid = recoverToolMarkup(reply)
+		}
+		if !valid {
+			return Answer{}, &upstreamError{stage: "invalid tool markup"}
 		}
 		if len(reply.ToolCalls) == 0 || final {
 			text := reply.Content

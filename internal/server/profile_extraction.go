@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 
@@ -51,7 +53,24 @@ func (a *api) processExtraction(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	fields, clarifications, err := a.agent.ExtractProfile(ctx, job.ID, job.Message, func(ctx context.Context) error {
+	history, err := a.store.ProfileExtractionHistory(ctx, job, 64)
+	if err != nil {
+		return true, a.store.FailProfileExtraction(ctx, job, true, time.Now())
+	}
+	const maxContextRunes = 36_000
+	contextTurns := make([]agent.Exchange, 0, len(history))
+	contextRunes := 0
+	for i := len(history) - 1; i >= 0; i-- {
+		turn := history[i]
+		reply := agent.CleanToolMarkup(turn.Reply)
+		contextRunes += utf8.RuneCountInString(turn.Question) + utf8.RuneCountInString(reply)
+		if contextRunes > maxContextRunes {
+			break
+		}
+		contextTurns = append(contextTurns, agent.Exchange{Question: turn.Question, Reply: reply})
+	}
+	slices.Reverse(contextTurns)
+	fields, clarifications, err := a.agent.ExtractProfile(ctx, job.ID, job.Message, contextTurns, func(ctx context.Context) error {
 		active, err := a.store.ProfileExtractionActive(ctx, job)
 		if err == nil && !active {
 			return errExtractionCanceled

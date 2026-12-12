@@ -19,6 +19,8 @@ type ProfileExtractionJob struct {
 	ID                 string
 	UserID             int64
 	Message            string
+	SessionID          string
+	MessageID          string
 	BaseProfileVersion int64
 	Attempt            int
 }
@@ -82,10 +84,27 @@ func (s *Store) ClaimProfileExtraction(ctx context.Context, now time.Time) (Prof
 			WHERE a.extract_profile = 1 AND j.attempts < ? AND j.available_at <= ?
 				AND (j.status = 'pending' OR (j.status = 'running' AND j.lease_until <= ?))
 			ORDER BY j.available_at, j.id LIMIT 1)
-		RETURNING id, user_id, message, base_profile_version, attempts`,
+		RETURNING id, user_id, message, base_profile_version, attempts, session_id, message_id`,
 		now.Add(extractionLease).UnixMilli(), maxExtractionAttempts, now.UnixMilli(), now.UnixMilli()).
-		Scan(&job.ID, &job.UserID, &job.Message, &job.BaseProfileVersion, &job.Attempt)
+		Scan(&job.ID, &job.UserID, &job.Message, &job.BaseProfileVersion, &job.Attempt, &job.SessionID, &job.MessageID)
 	return job, err
+}
+
+// ProfileExtractionHistory returns earlier turns from the same session and consent version.
+func (s *Store) ProfileExtractionHistory(ctx context.Context, job ProfileExtractionJob, limit int) ([]AIChatTurn, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT older.message_id, older.question, older.reply, '[]', older.created_at
+		FROM ai_chat_turns AS current
+		JOIN ai_consent AS consent ON consent.user_id = current.user_id
+			AND consent.version = current.consent_version AND consent.extract_profile = 1
+		JOIN ai_chat_turns AS older ON older.user_id = current.user_id AND older.session_id = current.session_id
+			AND older.consent_version = current.consent_version AND older.seq < current.seq
+		WHERE current.user_id = ? AND current.session_id = ? AND current.message_id = ?
+		ORDER BY older.seq DESC LIMIT ?`, job.UserID, job.SessionID, job.MessageID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanAIChatTurns(rows)
 }
 
 func (s *Store) ProfileExtractionActive(ctx context.Context, job ProfileExtractionJob) (bool, error) {
@@ -127,12 +146,16 @@ func (s *Store) FinishProfileExtraction(ctx context.Context, job ProfileExtracti
 		return err
 	}
 	reviewFields := fieldsRequiringReview(items, clarifications)
+	resolved := make(map[string]bool)
 	changed := false
 	for _, item := range items {
 		if item.Scope == ScopeWeek {
 			// A one-week override is independent of the long-term field, so a
 			// newer weekly_hours edit neither blocks nor invalidates it.
 			item.WeekStart = beijingWeekStart(time.Now())
+			if _, ok := profile.ProfilePreferences.applyOp(item.Field, item.Op, item.Delta); ok {
+				resolved[item.Field] = true
+			}
 			if err := saveWeekCandidate(ctx, tx, job, item, profile, now); err != nil {
 				return err
 			}
@@ -143,7 +166,11 @@ func (s *Store) FinishProfileExtraction(ctx context.Context, job ProfileExtracti
 		}
 		previous := profile.ProfilePreferences.fieldValue(item.Field)
 		updated, ok := profile.ProfilePreferences.applyOp(item.Field, item.Op, item.Delta)
-		if !ok || reflect.DeepEqual(updated.fieldValue(item.Field), previous) {
+		if !ok {
+			continue
+		}
+		resolved[item.Field] = true
+		if reflect.DeepEqual(updated.fieldValue(item.Field), previous) {
 			continue
 		}
 		if automatic && profile.TargetRecommendationYear != nil && !reviewFields[item.Field] &&
@@ -166,6 +193,25 @@ func (s *Store) FinishProfileExtraction(ctx context.Context, job ProfileExtracti
 	}
 	if changed {
 		if _, err := saveProfilePreferences(ctx, tx, job.UserID, profile, finishedAt); err != nil {
+			return err
+		}
+	}
+	for _, clarification := range clarifications {
+		for _, field := range clarification.Fields {
+			resolved[field] = true
+		}
+	}
+	for field := range resolved {
+		// A new answer or a more recent clarification supersedes older questions
+		// about that field in the same conversation.
+		if _, err := tx.ExecContext(ctx, `UPDATE profile_clarifications AS q SET resolved_at = ?
+			WHERE q.resolved_at IS NULL AND json_array_length(q.fields) = 1 AND json_extract(q.fields, '$[0]') = ?
+			AND EXISTS (
+				SELECT 1 FROM profile_extraction_jobs AS older_job
+				JOIN ai_chat_turns AS older ON older.user_id = older_job.user_id AND older.session_id = older_job.session_id AND older.message_id = older_job.message_id
+				JOIN ai_chat_turns AS current ON current.user_id = older.user_id AND current.session_id = older.session_id AND current.seq > older.seq
+				WHERE older_job.id = q.job_id AND current.user_id = ? AND current.session_id = ? AND current.message_id = ?
+			)`, now, field, job.UserID, job.SessionID, job.MessageID); err != nil {
 			return err
 		}
 	}
