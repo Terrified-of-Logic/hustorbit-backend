@@ -119,11 +119,11 @@ func TestAccountAndProfileContract(t *testing.T) {
 		string(me["personalization"]) != "true" || len(me["binding"]) == 0 || len(me["consent"]) == 0 {
 		t.Fatalf("new account response outside OpenAPI: %v", me)
 	}
-	const profile = `{"college":"计算机学院","major":"计算机科学与技术","enrollmentYear":2025,"grade":"大二","targetCohort":2029,"interests":["算法"],"weeklyHours":0,"target":88.5,"teamPreference":"愿意组队","recommendationIntent":false}`
+	const profile = `{"college":"计算机学院","major":"计算机科学与技术","enrollmentYear":2025,"targetCohort":2029,"interests":["算法"],"weeklyHours":0,"target":88.5,"teamPreference":"愿意组队","recommendationIntent":false}`
 	assertErrorCode(t, call(t, handler, "PUT", profilePath, strings.Replace(profile, "88.5", "88.1", 1), alice.Token, 400), "VALIDATION_FAILED")
 	saved := bodyAs[profileResponse](t, call(t, handler, "PUT", profilePath, profile, alice.Token, 200))
-	if saved.College != "计算机学院" || saved.Grade != "大二" || saved.WeeklyHours == nil || *saved.WeeklyHours != 0 ||
-		saved.Meta["grade"].Source != "user" || saved.Target == nil || *saved.Target != 88.5 ||
+	if saved.College != "计算机学院" || saved.Grade != gradeAt(2025, time.Now()) || saved.WeeklyHours == nil || *saved.WeeklyHours != 0 ||
+		saved.Meta["grade"].Source != "derived" || saved.Target == nil || *saved.Target != 88.5 ||
 		saved.RecommendationIntent == nil || *saved.RecommendationIntent {
 		t.Fatalf("unexpected saved profile: %+v", saved)
 	}

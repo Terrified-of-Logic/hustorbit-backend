@@ -83,20 +83,15 @@ func (a *api) saveProfile(c *gin.Context) {
 		return
 	}
 	input := request.profileInput
+	input.Grade = gradeAt(input.EnrollmentYear, time.Now())
 	input.College, input.Major = strings.TrimSpace(input.College), strings.TrimSpace(input.Major)
 	if fields := input.validation(); len(fields) != 0 {
 		writeError(c, http.StatusBadRequest, "VALIDATION_FAILED", "画像字段不合法", gin.H{"fields": fields})
 		return
 	}
-	var grade int
-	for i, label := range grades {
-		if input.Grade == label {
-			grade = i + 1
-		}
-	}
 	saved, err := a.store.SaveProfile(c.Request.Context(), currentUser(c).ID, store.ProfileInput{
 		Department: input.College, Major: input.Major, EntryYear: input.EnrollmentYear,
-		GradeOverride: &grade, TargetRecommendationYear: &input.TargetCohort, ExpectedVersion: request.ProfileVersion,
+		TargetRecommendationYear: &input.TargetCohort, ExpectedVersion: request.ProfileVersion,
 		ProfilePreferences: store.ProfilePreferences{
 			Interests: listOrEmpty(input.Interests), CompetitionExperience: input.CompetitionExperience,
 			WeeklyHours: input.WeeklyHours, TeamPreference: input.TeamPreference,
@@ -153,29 +148,24 @@ func (p profileInput) validation() gin.H {
 	return fields
 }
 
+func gradeAt(entryYear int, now time.Time) string {
+	now = now.In(beijing)
+	index := now.Year() - entryYear
+	if now.Month() < time.September {
+		index--
+	}
+	return grades[min(max(index, 0), len(grades)-1)]
+}
+
 func profileOf(p store.Profile) *profileResponse {
 	if p.TargetRecommendationYear == nil {
 		return nil
 	}
 	when := p.UpdatedAt.In(beijing)
 	userMeta := fieldMeta{Source: "user", ConfirmedAt: &when}
-	gradeMeta := userMeta
-	grade := 0
-	if p.GradeOverride != nil {
-		grade = *p.GradeOverride
-	}
-	if grade < 1 || grade > len(grades) {
-		now := time.Now().In(beijing)
-		grade = now.Year() - p.EntryYear + 1
-		if now.Month() < time.September {
-			grade--
-		}
-		grade = min(max(grade, 1), len(grades))
-		gradeMeta.Source = "derived"
-	}
 	input := profileInput{
 		College: p.Department, Major: p.Major, EnrollmentYear: p.EntryYear,
-		Grade: grades[grade-1], TargetCohort: *p.TargetRecommendationYear,
+		Grade: gradeAt(p.EntryYear, time.Now()), TargetCohort: *p.TargetRecommendationYear,
 		Interests: listOrEmpty(p.Interests), CompetitionExperience: p.CompetitionExperience,
 		WeeklyHours: p.WeeklyHours, TeamPreference: p.TeamPreference,
 		ImproveCourses: listOrEmpty(p.TargetCourses), Target: p.WeightedScoreGoal,
@@ -196,7 +186,7 @@ func profileOf(p store.Profile) *profileResponse {
 	}
 	meta := map[string]fieldMeta{
 		"college": userMeta, "major": userMeta, "enrollmentYear": userMeta,
-		"grade": gradeMeta, "targetCohort": userMeta, "interests": userMeta, "improveCourses": userMeta,
+		"targetCohort": userMeta, "interests": userMeta, "improveCourses": userMeta,
 	}
 	for field, present := range map[string]bool{
 		"competitionExperience": input.CompetitionExperience != "", "weeklyHours": input.WeeklyHours != nil,
@@ -217,6 +207,7 @@ func profileOf(p store.Profile) *profileResponse {
 			}
 		}
 	}
+	meta["grade"] = fieldMeta{Source: "derived"}
 	return &profileResponse{profileInput: input, Meta: meta, Version: p.Version}
 }
 
