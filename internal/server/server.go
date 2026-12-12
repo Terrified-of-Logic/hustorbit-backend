@@ -4,6 +4,7 @@ package server
 import (
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -40,8 +41,13 @@ func New(cfg config.Config, logger *slog.Logger, database *store.Store) (*Server
 	if err != nil {
 		return nil, err
 	}
-	api := &api{store: database, logger: logger, signingKey: key, secureCookies: cfg.Env != "development", bingyan: upstream, agent: assistant}
+	api := &api{store: database, logger: logger, signingKey: key, secureCookies: cfg.Env != "development", bingyan: upstream, agent: assistant, loginLimit: newLoginLimiter()}
 	router := gin.New()
+	// gin 默认信任所有代理，客户端可以伪造 X-Forwarded-For 绕过按 IP 的登录限流。
+	// 只信任显式配置的代理；未配置时 ClientIP 就是连接地址。
+	if err := router.SetTrustedProxies(cfg.TrustedProxies); err != nil {
+		return nil, fmt.Errorf("TRUSTED_PROXIES: %w", err)
+	}
 	protection := http.NewCrossOriginProtection()
 	router.Use(requestLogger(logger), gin.CustomRecoveryWithWriter(io.Discard, api.recover))
 	router.Use(func(c *gin.Context) {
@@ -125,6 +131,7 @@ func New(cfg config.Config, logger *slog.Logger, database *store.Store) (*Server
 	account.DELETE("/courses/:courseId/credits/confirm", api.requireBearer, api.resetCourseCredit)
 
 	account.POST("/auth/logout", api.logout)
+	account.PUT("/auth/password", api.requireBearer, api.changePassword)
 	account.GET("/auth/me", api.requireSession, api.legacyMe)
 	account.GET("/me/profile", api.requireSession, api.getProfile)
 	account.PUT("/me/profile", api.requireSession, api.putProfile)
@@ -146,6 +153,7 @@ type api struct {
 	secureCookies bool
 	bingyan       *bingyan.Service
 	agent         *agent.Service
+	loginLimit    *loginLimiter
 }
 
 var beijing = time.FixedZone("Asia/Shanghai", 8*60*60)
