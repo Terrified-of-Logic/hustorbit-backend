@@ -36,7 +36,7 @@ func New(cfg config.Config, logger *slog.Logger, database *store.Store) (*Server
 	if err != nil {
 		return nil, err
 	}
-	assistant, err := agent.New(cfg.AI.APIKey, cfg.AI.Endpoint)
+	assistant, err := agent.New(cfg.AI.APIKey, cfg.AI.Endpoint, cfg.AI.Model)
 	if err != nil {
 		return nil, err
 	}

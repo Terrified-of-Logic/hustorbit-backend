@@ -13,10 +13,11 @@ import (
 )
 
 var (
-	ErrInvalidUsername = errors.New("昵称须为 2–20 个字符")
-	ErrInvalidPassword = errors.New("密码须至少 6 个字符，且不超过 72 字节")
-	ErrUsernameInUse   = errors.New("昵称已注册")
-	ErrCredentials     = errors.New("invalid username or password")
+	ErrInvalidUsername  = errors.New("昵称须为 2–20 个字符")
+	ErrInvalidPassword  = errors.New("密码须至少 6 个字符，且不超过 72 字节")
+	ErrUsernameInUse    = errors.New("昵称已注册")
+	ErrCredentials      = errors.New("invalid username or password")
+	ErrInvalidCourseKey = errors.New("课程标识不合法")
 )
 
 type User struct {

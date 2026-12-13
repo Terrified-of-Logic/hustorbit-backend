@@ -29,7 +29,7 @@ func testProvider(t *testing.T, serve func(http.ResponseWriter, testCompletionRe
 		serve(w, body)
 	}))
 	t.Cleanup(provider.Close)
-	service, err := New("fixture", provider.URL)
+	service, err := New("fixture", provider.URL, "")
 	if err != nil {
 		t.Fatal(err)
 	}

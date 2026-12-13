@@ -89,13 +89,25 @@ func scanAIChatTurns(rows *sql.Rows) ([]AIChatTurn, error) {
 	return items, nil
 }
 
+// SetAIChatSessionTitle stores the model-generated short title for a session.
+func (s *Store) SetAIChatSessionTitle(ctx context.Context, userID int64, sessionID, title string, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO ai_chat_session_titles (user_id, session_id, title, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (user_id, session_id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at`,
+		userID, sessionID, title, now.UnixMilli())
+	return err
+}
+
 // AIChatSessions lists the user's sessions by most recent activity. The title
-// is the first question in the session.
+// is the model-generated one when present, otherwise the first question.
 func (s *Store) AIChatSessions(ctx context.Context, userID int64, limit int) ([]AIChatSession, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT t.session_id, COUNT(*), MIN(t.created_at), MAX(t.created_at),
-		(SELECT first.question FROM ai_chat_turns AS first
-			WHERE first.user_id = t.user_id AND first.session_id = t.session_id
-			ORDER BY first.seq LIMIT 1)
+		COALESCE(
+			(SELECT titles.title FROM ai_chat_session_titles AS titles
+				WHERE titles.user_id = t.user_id AND titles.session_id = t.session_id),
+			(SELECT first.question FROM ai_chat_turns AS first
+				WHERE first.user_id = t.user_id AND first.session_id = t.session_id
+				ORDER BY first.seq LIMIT 1))
 		FROM ai_chat_turns AS t
 		WHERE t.user_id = ?
 		GROUP BY t.session_id

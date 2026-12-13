@@ -77,6 +77,11 @@ func TestAgentUsesOnlyAuthorizedContext(t *testing.T) {
 	requests := make(chan captured, 12)
 	revocations := make(chan func(), 1)
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Title generation is asynchronous and uses a separate provider session.
+		if strings.HasPrefix(r.Header.Get("X-OpenCode-Session"), "title-") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		var req request
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Errorf("decode upstream request: %v", err)

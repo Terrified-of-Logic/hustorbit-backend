@@ -154,10 +154,47 @@ func (a *api) chat(c *gin.Context) {
 		a.fail(c, err)
 		return
 	}
-	answer, err := a.agent.Run(ctx, sessionID, profileQuestionSystem(questions), input.Message, history, tools, checkConsent)
+	stream := c.GetHeader("Accept") == "application/x-ndjson"
+	writeEvent := func(event gin.H) error {
+		if !c.Writer.Written() {
+			c.Header("Content-Type", "application/x-ndjson; charset=utf-8")
+			c.Header("X-Accel-Buffering", "no")
+			c.Header("Cache-Control", "no-store, no-transform")
+		}
+		if err := json.NewEncoder(c.Writer).Encode(event); err != nil {
+			return err
+		}
+		c.Writer.Flush()
+		return nil
+	}
+	var emit agent.TextDelta
+	if stream {
+		emit = func(delta string) error {
+			if delta == "" {
+				return writeEvent(gin.H{"type": "reset"})
+			}
+			return writeEvent(gin.H{"type": "delta", "text": delta})
+		}
+	}
+	chatError := func(status int, code, message string) {
+		if c.Writer.Written() {
+			_ = writeEvent(gin.H{"type": "error", "status": status, "code": code, "message": message})
+			return
+		}
+		respondError(c, status, code, message)
+	}
+	internalError := func(err error) {
+		a.logger.Error("chat request failed", "error", err)
+		chatError(http.StatusInternalServerError, "INTERNAL", "服务暂不可用")
+	}
+	answer, err := a.agent.RunStream(ctx, sessionID, profileQuestionSystem(questions), input.Message, history, tools, checkConsent, emit)
 	switch {
 	case err == nil:
 		answer.Text = addProfileQuestion(answer.Text, input.Message, history, questions)
+		firstTurn := false
+		if stored, err := a.store.AIChatMessages(ctx, userID, input.SessionID, 1); err == nil {
+			firstTurn = len(stored) == 0
+		}
 		payload, err := json.Marshal(answer.Sources)
 		if err == nil {
 			err = a.store.AppendAIChatTurn(ctx, userID, input.SessionID, input.MessageID, input.Message,
@@ -165,39 +202,48 @@ func (a *api) chat(c *gin.Context) {
 		}
 		if err != nil {
 			if ctx.Err() == nil {
-				a.fail(c, err)
+				internalError(err)
 			}
 			return
+		}
+		if firstTurn {
+			// 首轮问答结束后异步起标题，不拖慢这次回复。
+			go a.generateSessionTitle(userID, input.SessionID, input.MessageID, input.Message)
 		}
 		if settings.Consent.ExtractProfile {
 			if err := a.store.QueueProfileExtraction(ctx, userID, settings.Version, input.SessionID, input.MessageID, input.Message); err != nil && ctx.Err() == nil {
 				a.logger.Warn("profile extraction could not be queued")
 			}
 		}
-		c.JSON(http.StatusOK, struct {
+		result := struct {
 			agent.Answer
 			aiDrafts
 			Model        string `json:"model"`
 			SessionID    string `json:"sessionId"`
 			MessageID    string `json:"messageId"`
 			HistoryProof string `json:"historyProof"`
-		}{answer, drafts, agent.Model, input.SessionID, input.MessageID,
-			hex.EncodeToString(a.signAIHistory(sessionID, input.Message, aiHistoryReply(answer.Text)))})
+		}{answer, drafts, a.agent.Model(), input.SessionID, input.MessageID,
+			hex.EncodeToString(a.signAIHistory(sessionID, input.Message, aiHistoryReply(answer.Text)))}
+		if stream {
+			_ = writeEvent(gin.H{"type": "done", "result": result})
+		} else {
+			c.JSON(http.StatusOK, result)
+		}
 	case errors.Is(err, errAIConsentChanged):
-		respondError(c, http.StatusConflict, "AI_CONSENT_CHANGED", "AI 授权已变更，请重试")
+		chatError(http.StatusConflict, "AI_CONSENT_CHANGED", "AI 授权已变更，请重试")
 	case errors.Is(err, agent.ErrBusy), errors.Is(err, agent.ErrLimit):
-		respondError(c, http.StatusTooManyRequests, "AI_RATE_LIMITED", "AI 服务繁忙，请稍后重试")
+		chatError(http.StatusTooManyRequests, "AI_RATE_LIMITED", "AI 服务繁忙，请稍后重试")
 	case errors.Is(err, context.DeadlineExceeded):
-		respondError(c, http.StatusGatewayTimeout, "AI_TIMEOUT", "AI 响应超时")
+		chatError(http.StatusGatewayTimeout, "AI_TIMEOUT", "AI 响应超时")
 	case errors.Is(err, agent.ErrRejected):
-		respondError(c, http.StatusBadGateway, "AI_PROVIDER_REJECTED", "模型服务拒绝了请求")
+		chatError(http.StatusBadGateway, "AI_PROVIDER_REJECTED", "模型服务拒绝了请求")
 	case errors.Is(err, agent.ErrUpstream):
 		a.logger.Warn("chat completion failed", "reason", err.Error())
-		respondError(c, http.StatusBadGateway, "AI_UPSTREAM_ERROR", "模型服务暂不可用")
+		chatError(http.StatusBadGateway, "AI_UPSTREAM_ERROR", "模型服务暂不可用")
 	case errors.Is(err, context.Canceled), ctx.Err() != nil:
 		return
 	default:
-		a.fail(c, err)
+		internalError(err)
 	}
 }
 
@@ -246,6 +292,22 @@ type aiChatMessage struct {
 	Reply     string         `json:"reply"`
 	Sources   []agent.Source `json:"sources"`
 	CreatedAt time.Time      `json:"createdAt"`
+}
+
+// generateSessionTitle 用首条提问生成会话标题，失败就保留原问题。
+func (a *api) generateSessionTitle(userID int64, sessionID, messageID, question string) {
+	if a.agent == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), agent.Timeout)
+	defer cancel()
+	title, err := a.agent.Title(ctx, sessionID+"-"+messageID, question)
+	if err != nil || title == "" {
+		return
+	}
+	if err := a.store.SetAIChatSessionTitle(ctx, userID, sessionID, title, time.Now()); err != nil {
+		a.logger.Warn("chat title could not be stored")
+	}
 }
 
 func (a *api) listAIChatSessions(c *gin.Context) {

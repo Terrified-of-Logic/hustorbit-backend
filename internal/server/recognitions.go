@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -13,6 +14,10 @@ import (
 	"hustorbit-backend/internal/competition"
 	"hustorbit-backend/internal/store"
 )
+
+// trailingRuleCode matches the rule code a clause section ends with, such as
+// "J8" in "人工智能与自动化学院奖励加分细则 · J8".
+var trailingRuleCode = regexp.MustCompile(`([A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*)\s*$`)
 
 type recognitionScope struct {
 	college, major string
@@ -109,6 +114,12 @@ func recognitionItems(edition competition.Edition, scope recognitionScope, histo
 			if rule.CompetitionID != edition.CompetitionID {
 				continue
 			}
+			// The edition's own recognitions and the policy reward rule describe
+			// the same clause; keep only the curated recognition item so the
+			// detail page does not show one rule twice.
+			if rewardRuleRecognized(items, *policy, rule) {
+				continue
+			}
 			items = append(items, recognitionItem{
 				Recognition: competition.Recognition{
 					ID: policy.ID + "-" + strings.ToLower(rule.Code), College: policy.College, Cohort: policy.Cohort,
@@ -125,6 +136,46 @@ func recognitionItems(edition competition.Edition, scope recognitionScope, histo
 	}
 	slices.SortStableFunc(items, func(a, b recognitionItem) int { return b.Cohort - a.Cohort })
 	return items
+}
+
+// rewardRuleRecognized reports whether an item already on the edition covers
+// the policy reward rule, so synthesizing an "applicable" item would repeat it.
+// The numbered clause section is the precise signal; when it is missing or
+// differs, the item's own clause source is enough to assume the same policy
+// clause is already documented.
+func rewardRuleRecognized(items []recognitionItem, policy academic.Policy, rule academic.RewardRule) bool {
+	for _, item := range items {
+		if !sameRewardScope(item.Recognition, policy) {
+			continue
+		}
+		if code := sectionRuleCode(item.Clause.Section); code != "" && rule.Code != "" && strings.EqualFold(code, rule.Code) {
+			return true
+		}
+	}
+	for _, item := range items {
+		if !sameRewardScope(item.Recognition, policy) || item.Clause.SourceID != policy.RewardSource.SourceID {
+			continue
+		}
+		if item.Status == "listed" || item.Status == "applicable" {
+			return true
+		}
+	}
+	return false
+}
+
+func sameRewardScope(recognition competition.Recognition, policy academic.Policy) bool {
+	return (policy.College == "" || recognition.College == policy.College) &&
+		(policy.Cohort == 0 || recognition.Cohort == policy.Cohort)
+}
+
+// sectionRuleCode returns the trailing rule code of a clause section, or "" when
+// the section does not end with one.
+func sectionRuleCode(section string) string {
+	match := trailingRuleCode.FindStringSubmatch(strings.TrimSpace(section))
+	if match == nil {
+		return ""
+	}
+	return match[1]
 }
 
 func (a *api) competitionRecognitions(c *gin.Context) {

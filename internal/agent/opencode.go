@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	Model           = "deepseek-v4.1-flash"
+	DefaultModel    = "deepseek-v4.1-flash"
 	defaultEndpoint = "https://opencode.ai/inference/go/openai/v1/chat/completions"
 	Timeout         = 35 * time.Second
 )
@@ -46,24 +46,36 @@ func (e *upstreamError) Unwrap() error { return ErrUpstream }
 type Service struct {
 	endpoint     string
 	key          string
+	model        string
 	client       http.Client
 	slots        chan struct{}
 	profileSlots chan struct{}
 }
 
-func New(key, endpoint string) (*Service, error) {
+// Model reports the model id sent to the provider.
+func (s *Service) Model() string {
+	if s == nil || s.model == "" {
+		return DefaultModel
+	}
+	return s.model
+}
+
+func New(key, endpoint, model string) (*Service, error) {
 	if key == "" {
 		return nil, nil
 	}
 	if endpoint == "" {
 		endpoint = defaultEndpoint
 	}
+	if model == "" {
+		model = DefaultModel
+	}
 	parsed, err := url.Parse(endpoint)
 	if err != nil || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" ||
 		(parsed.Scheme != "https" && !(parsed.Scheme == "http" && net.ParseIP(parsed.Hostname()).IsLoopback())) {
 		return nil, errors.New("AI endpoint must be an HTTPS URL or a loopback HTTP URL without credentials, query or fragment")
 	}
-	return &Service{endpoint: endpoint, key: key, slots: make(chan struct{}, 2), profileSlots: make(chan struct{}, 1), client: http.Client{
+	return &Service{endpoint: endpoint, key: key, model: model, slots: make(chan struct{}, 2), profileSlots: make(chan struct{}, 1), client: http.Client{
 		Timeout: Timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -128,6 +140,11 @@ type Answer struct {
 
 // Run checks consent before sending each model request and returning an answer.
 func (s *Service) Run(ctx context.Context, session, system, prompt string, history []Exchange, tools []Tool, checkConsent func(context.Context) error) (Answer, error) {
+	return s.RunStream(ctx, session, system, prompt, history, tools, checkConsent, nil)
+}
+
+// RunStream checks consent again before each piece of model text leaves the service.
+func (s *Service) RunStream(ctx context.Context, session, system, prompt string, history []Exchange, tools []Tool, checkConsent func(context.Context) error, emit TextDelta) (Answer, error) {
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
@@ -159,6 +176,14 @@ func (s *Service) Run(ctx context.Context, session, system, prompt string, histo
 		// Reserve the last round for an answer, even if the model would keep searching.
 		final := round == maxRounds-1 || toolCalls >= maxTools
 		options := completionOptions{final: final}
+		if emit != nil {
+			options.emit = func(delta string) error {
+				if err := checkConsent(ctx); err != nil {
+					return err
+				}
+				return emit(delta)
+			}
+		}
 		reply, err := s.completeChat(ctx, session, conversation, defs, options, checkConsent, &retryAvailable)
 		if err != nil {
 			return Answer{}, err
@@ -230,6 +255,7 @@ func (s *Service) Run(ctx context.Context, session, system, prompt string, histo
 }
 
 type completionOptions struct {
+	emit     TextDelta
 	jsonMode bool
 	final    bool
 }
@@ -275,8 +301,9 @@ func (s *Service) complete(ctx context.Context, session string, messages []messa
 		ToolChoice     string           `json:"tool_choice,omitempty"`
 		MaxTokens      int              `json:"max_tokens"`
 		Thinking       json.RawMessage  `json:"thinking"`
+		Stream         bool             `json:"stream,omitempty"`
 		ResponseFormat json.RawMessage  `json:"response_format,omitempty"`
-	}{Model, messages, tools, toolChoice, 1500, json.RawMessage(`{"type":"disabled"}`), format})
+	}{s.Model(), messages, tools, toolChoice, 1500, json.RawMessage(`{"type":"disabled"}`), options.emit != nil, format})
 	if err != nil {
 		return message{}, &upstreamError{stage: "encode request"}
 	}
@@ -288,6 +315,9 @@ func (s *Service) complete(ctx context.Context, session string, messages []messa
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "hustorbit-agent/1.0")
 	req.Header.Set("X-OpenCode-Session", session)
+	if options.emit != nil {
+		req.Header.Set("Accept", "text/event-stream")
+	}
 	res, err := s.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -306,6 +336,13 @@ func (s *Service) complete(ctx context.Context, session string, messages []messa
 		return message{}, &upstreamError{stage: "gateway response", status: res.StatusCode, temporary: true}
 	default:
 		return message{}, &upstreamError{stage: "unexpected status", status: res.StatusCode}
+	}
+	if options.emit != nil && strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") {
+		reply, err := readCompletionStream(res.Body, options.emit)
+		if ctx.Err() != nil {
+			return message{}, ctx.Err()
+		}
+		return reply, err
 	}
 	const maxBody = 128 << 10
 	payload, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))

@@ -12,6 +12,7 @@ import (
 type AIConfig struct {
 	APIKey   string `json:"apiKey"`
 	Endpoint string `json:"endpoint,omitempty"`
+	Model    string `json:"model,omitempty"`
 }
 
 func loadAIConfig() (AIConfig, error) {
@@ -32,11 +33,12 @@ func loadAIConfig() (AIConfig, error) {
 	decoder.DisallowUnknownFields()
 	var config AIConfig
 	if err := decoder.Decode(&config); err != nil || decoder.Decode(new(any)) != io.EOF {
-		return AIConfig{}, errors.New("AI configuration must be a single JSON object with apiKey and optional endpoint")
+		return AIConfig{}, errors.New("AI configuration must be a single JSON object with apiKey and optional endpoint and model")
 	}
 	config.APIKey = strings.TrimSpace(config.APIKey)
 	if config.APIKey == "" {
 		return AIConfig{}, errors.New("AI configuration requires apiKey")
 	}
+	config.Model = strings.TrimSpace(config.Model)
 	return config, nil
 }

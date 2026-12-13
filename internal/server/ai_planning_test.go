@@ -29,6 +29,11 @@ func TestAgentPlanningDraftsAndAuthorization(t *testing.T) {
 	}
 	requests := make(chan upstreamRequest, 12)
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Title generation is asynchronous and uses a separate provider session.
+		if strings.HasPrefix(r.Header.Get("X-OpenCode-Session"), "title-") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		var request upstreamRequest
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Error(err)
