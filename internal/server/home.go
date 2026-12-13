@@ -144,97 +144,37 @@ func (a *api) home(c *gin.Context) {
 		a.fail(c, err)
 		return
 	}
-	materials, hot := a.homeBingyan(ctx, binding, hidden)
-	cards = append(cards[:min(len(cards), 4)], materials...)
+	hot := a.homeHot(ctx, binding)
+	cards = cards[:min(len(cards), 4)]
 	c.JSON(http.StatusOK, gin.H{"personalized": settings.Personalization, "asOf": now.In(beijing).Format(time.DateOnly),
 		"todos": events[:min(len(events), 12)], "cards": cards, "hot": hot, "progress": progress})
 }
 
-func (a *api) homeBingyan(ctx context.Context, binding store.BingyanBinding, hidden map[string]bool) ([]homeCard, []homeHotPost) {
-	materials, hot := []homeCard{}, []homeHotPost{}
+// Materials load independently from the same course list as the dashboard.
+func (a *api) homeHot(ctx context.Context, binding store.BingyanBinding) []homeHotPost {
+	posts := []homeHotPost{}
 	if binding.Status != "connected" {
-		return materials, hot
+		return posts
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	hotDone := make(chan []homeHotPost, 1)
-	go func() {
-		posts := []homeHotPost{}
-		result, err := a.bingyan.Fetch(ctx, binding, bingyan.HotPosts, "", "page_size=5")
-		if err == nil {
-			data, err := decodeBingyan[bingyan.Page[struct {
-				ID          string `json:"id"`
-				Title       string `json:"title"`
-				Content     string `json:"content"`
-				PublishedAt string `json:"publish_time"`
-				Publisher   struct {
-					Nickname string `json:"nickname"`
-				} `json:"publisher"`
-			}]](result)
-			if err == nil {
-				for _, post := range data.Items {
-					posts = append(posts, homeHotPost{ID: post.ID, Title: post.Title, Content: post.Content,
-						PublishedAt: post.PublishedAt, Publisher: post.Publisher.Nickname})
-				}
-			}
-		}
-		hotDone <- posts
-	}()
-
-	termResult, err := a.bingyan.Fetch(ctx, binding, bingyan.Terms, "", "")
+	result, err := a.bingyan.Fetch(ctx, binding, bingyan.HotPosts, "", "page_size=5")
 	if err == nil {
-		terms, err := decodeBingyan[struct {
-			Terms []bingyan.Term `json:"terms"`
-		}](termResult)
+		data, err := decodeBingyan[bingyan.Page[struct {
+			ID          string `json:"id"`
+			Title       string `json:"title"`
+			Content     string `json:"content"`
+			PublishedAt string `json:"publish_time"`
+			Publisher   struct {
+				Nickname string `json:"nickname"`
+			} `json:"publisher"`
+		}]](result)
 		if err == nil {
-			for _, term := range terms.Terms {
-				if !term.Current {
-					continue
-				}
-				materials = a.homeMaterials(ctx, binding, term.ID, hidden)
-				break
+			for _, post := range data.Items {
+				posts = append(posts, homeHotPost{ID: post.ID, Title: post.Title, Content: post.Content,
+					PublishedAt: post.PublishedAt, Publisher: post.Publisher.Nickname})
 			}
 		}
 	}
-	return materials, <-hotDone
-}
-
-func (a *api) homeMaterials(ctx context.Context, binding store.BingyanBinding, termID string, hidden map[string]bool) []homeCard {
-	items := []homeCard{}
-	result, err := a.bingyan.Fetch(ctx, binding, bingyan.TermDetail, termID, "")
-	if err != nil {
-		return items
-	}
-	timetable, err := decodeBingyan[bingyan.Timetable](result)
-	if err != nil {
-		return items
-	}
-	seen := map[string]bool{}
-	searched := 0
-	for _, row := range timetable.Courses {
-		if searched == 4 || len(items) == 3 || ctx.Err() != nil {
-			break
-		}
-		name := strings.TrimSpace(row.Name)
-		if row.Custom || name == "" || seen[name] {
-			continue
-		}
-		seen[name] = true
-		searched++
-		search := newMaterialSearch(name)
-		found, _, err := a.lookupCourseMaterials(ctx, binding, search, 1, 5)
-		if err != nil {
-			continue
-		}
-		for _, material := range found.Items {
-			id := "material:" + material.ID
-			if hidden[id] || seen[id] || material.ID == "" || !isWebURL(material.URL) || search.match(material) == 0 {
-				continue
-			}
-			seen[id] = true
-			items = append(items, homeCard{ID: id, Type: "material", Title: material.Title, TargetID: name, Reason: "本学期在修：" + name, URL: material.URL})
-			break
-		}
-	}
-	return items
+	return posts
 }

@@ -21,6 +21,7 @@ import (
 )
 
 type materialItem struct {
+	MatchScore    int       `json:"matchScore"`
 	ID            string    `json:"id"`
 	Title         string    `json:"title"`
 	URL           string    `json:"url"`
@@ -28,6 +29,32 @@ type materialItem struct {
 	Tags          []string  `json:"tags"`
 	DownloadCount int       `json:"downloadCount"`
 	UpdatedAt     time.Time `json:"updatedAt"`
+}
+
+// Only resolve manual names from the authenticated account. Manual IDs must
+// never grant access to synced grades, credit confirmations or evaluations.
+func (a *api) materialAccess(c *gin.Context) (store.BingyanBinding, []store.CourseRef, bool) {
+	if c.Query("source") != "manual" {
+		return a.courseAccess(c)
+	}
+	ctx, user := c.Request.Context(), currentUser(c)
+	binding, err := a.store.BingyanBinding(ctx, user.ID)
+	if err != nil {
+		a.fail(c, err)
+		return binding, nil, false
+	}
+	courses, err := a.store.ManualCourses(ctx, user.ID)
+	if err != nil {
+		a.fail(c, err)
+		return binding, nil, false
+	}
+	for _, course := range courses {
+		if course.ID == c.Param("courseId") {
+			return binding, []store.CourseRef{{ID: course.ID, Name: course.Name}}, true
+		}
+	}
+	respondError(c, http.StatusNotFound, "NOT_FOUND", "当前账号未找到该课程")
+	return binding, nil, false
 }
 
 func (a *api) courseMaterials(c *gin.Context) {
@@ -41,7 +68,7 @@ func (a *api) courseMaterials(c *gin.Context) {
 		validationError(c, "pageSize", "每页条数须在 1–20 之间")
 		return
 	}
-	binding, refs, ok := a.courseAccess(c)
+	binding, refs, ok := a.materialAccess(c)
 	if !ok {
 		return
 	}
@@ -55,11 +82,11 @@ func (a *api) courseMaterials(c *gin.Context) {
 	items := make([]materialItem, 0, len(data.Items))
 	for _, material := range data.Items {
 		updatedAt, err := time.Parse(time.RFC3339, material.UpdatedAt)
-		if err != nil {
+		if err != nil || strings.TrimSpace(material.Title) == "" {
 			continue
 		}
 		items = append(items, materialItem{
-			ID: material.ID, Title: material.Title, URL: material.URL, Category: material.Category.Name,
+			MatchScore: search.match(material), ID: material.ID, Title: material.Title, URL: material.URL, Category: material.Category.Name,
 			Tags: listOrEmpty(material.Tags), DownloadCount: material.DownloadCount, UpdatedAt: updatedAt.In(beijing),
 		})
 	}
@@ -141,9 +168,9 @@ func (a *api) lookupCourseMaterials(ctx context.Context, binding store.BingyanBi
 	if search.query == "" {
 		return bingyan.Page[bingyan.Material]{}, bingyan.Result{}, nil
 	}
-	// Search by the matching course category when the timetable adds edition or semester suffixes.
+	// Prefer a unique course category, including aliases and semester variants.
 	// The keyword search only indexes material titles, descriptions, and tags.
-	categoryID, err := a.wikiMaterialCategory(ctx, binding, search)
+	category, err := a.wikiMaterialCategory(ctx, binding, search)
 	var expired *bingyan.Expired
 	if errors.As(err, &expired) {
 		return bingyan.Page[bingyan.Material]{}, bingyan.Result{}, err
@@ -157,6 +184,7 @@ func (a *api) lookupCourseMaterials(ctx context.Context, binding store.BingyanBi
 		data, err := decodeBingyan[bingyan.Page[bingyan.Material]](result)
 		return data, result, err
 	}
+	categoryID := category.ID
 	var data bingyan.Page[bingyan.Material]
 	var result bingyan.Result
 	if categoryID != "" {
@@ -171,7 +199,14 @@ func (a *api) lookupCourseMaterials(ctx context.Context, binding store.BingyanBi
 			data, result, err = fetch("category_id", categoryID, page)
 		}
 	}
-	if categoryID == "" {
+	if categoryID != "" {
+		// Some category pages omit category metadata on the individual rows.
+		for i := range data.Items {
+			if data.Items[i].Category.Name == "" {
+				data.Items[i].Category = category
+			}
+		}
+	} else {
 		data, result, err = fetch("q", search.query, page)
 	}
 	if err != nil {
@@ -188,36 +223,36 @@ func (a *api) lookupCourseMaterials(ctx context.Context, binding store.BingyanBi
 	return data, result, nil
 }
 
-func (a *api) wikiMaterialCategory(ctx context.Context, binding store.BingyanBinding, search materialSearch) (string, error) {
-	if len(search.keys) < 2 {
-		return "", nil
+func (a *api) wikiMaterialCategory(ctx context.Context, binding store.BingyanBinding, search materialSearch) (bingyan.WikiCategory, error) {
+	if len(search.keys) == 0 {
+		return bingyan.WikiCategory{}, nil
 	}
 	query := url.Values{"parent": {"课程"}, "q": {search.query}, "page_size": {"20"}}
 	result, err := a.bingyan.Fetch(ctx, binding, bingyan.WikiCategories, "", query.Encode())
 	if err != nil {
-		return "", err
+		return bingyan.WikiCategory{}, err
 	}
 	categories, err := decodeBingyan[bingyan.Page[bingyan.WikiCategory]](result)
 	if err != nil {
-		return "", err
+		return bingyan.WikiCategory{}, err
 	}
 	for _, key := range search.keys {
-		id := ""
+		var found bingyan.WikiCategory
 		for _, category := range categories.Items {
 			if !wikiCategoryID.MatchString(category.ID) || (materialNameKey(category.Name) != key &&
 				!slices.ContainsFunc(category.Aliases, func(alias string) bool { return materialNameKey(alias) == key })) {
 				continue
 			}
-			if id != "" && id != category.ID {
-				return "", nil
+			if found.ID != "" && found.ID != category.ID {
+				return bingyan.WikiCategory{}, nil
 			}
-			id = category.ID
+			found = category
 		}
-		if id != "" {
-			return id, nil
+		if found.ID != "" {
+			return found, nil
 		}
 	}
-	return "", nil
+	return bingyan.WikiCategory{}, nil
 }
 
 type evaluationReview struct {

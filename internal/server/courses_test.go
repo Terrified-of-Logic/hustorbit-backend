@@ -395,3 +395,37 @@ func TestPublicElectiveCreditsNeedConfirmation(t *testing.T) {
 		t.Fatalf("confirmation was not preserved: %+v", credit)
 	}
 }
+
+func TestManualCourseMaterialAccess(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/me":
+			mockJSON(w, 200, `{"nickname":"资料测试"}`)
+		case "/v1/wiki/categories":
+			if r.URL.Query().Get("q") != "力学" {
+				t.Errorf("unexpected course %s", r.URL)
+			}
+			mockJSON(w, 200, `{"items":[{"id":"69d3a0cfd40f2133774f9b79","name":"理论力学","aliases":["力学"]}]}`)
+		case "/v1/wiki/search":
+			if r.URL.Query().Get("category_id") != "69d3a0cfd40f2133774f9b79" {
+				t.Errorf("unexpected query %s", r.URL)
+			}
+			mockJSON(w, 200, `{"items":[{"id":"exam","title":"往年试卷","url":"https://wiki.example/exam","updated_at":"2026-11-20T02:00:00Z"}]}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			mockJSON(w, 500, `{}`)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	_, handler := openBingyanServer(t, filepath.Join(t.TempDir(), "materials.db"), upstream.URL)
+	alice := registerBingyanUser(t, handler, "资料甲").Token
+	bob := registerBingyanUser(t, handler, "资料乙").Token
+	call(t, handler, "POST", "/api/v1/bingyan/connect", `{"apiKey":"`+aliceKey+`"}`, alice, 200)
+	manual := bodyAs[store.ManualCourse](t, call(t, handler, "POST", "/api/v1/courses/manual", `{"name":"力学","term":"20261","credits":4,"category":"必修"}`, alice, 200))
+	path := "/api/v1/courses/" + manual.ID + "/materials?source=manual&pageSize=20"
+	call(t, handler, "GET", path, "", bob, 404)
+	data := bodyAs[struct{ Items []materialItem }](t, call(t, handler, "GET", path, "", alice, 200))
+	if len(data.Items) != 1 || data.Items[0].MatchScore != 3 || data.Items[0].Category != "理论力学" {
+		t.Fatalf("unexpected materials %+v", data)
+	}
+}
