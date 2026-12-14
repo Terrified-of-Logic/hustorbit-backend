@@ -83,7 +83,7 @@ func (a *api) aiTools(user store.User, settings store.AISettings) []agent.Tool {
 		}))
 	}
 	if consent.ShareCourses {
-		tools = append(tools, aiPersonalTool("get_course_summary", "读取当前用户已同步课程的名称与学期，适合关联课程资料", func(ctx context.Context) (agent.ToolResult, error) {
+		tools = append(tools, aiPersonalTool("get_course_summary", "读取当前用户手动录入或冰岩同步的课程名称、学期和已填学分，适合关联课程资料；未连接冰岩时仍会返回手动课程", func(ctx context.Context) (agent.ToolResult, error) {
 			return a.aiCourses(ctx, userID)
 		}))
 	}
@@ -292,19 +292,38 @@ func (a *api) aiGrades(ctx context.Context, userID int64) (agent.ToolResult, err
 
 func (a *api) aiCourses(ctx context.Context, userID int64) (agent.ToolResult, error) {
 	binding, err := a.store.BingyanBinding(ctx, userID)
-	if err != nil || binding.Status != "connected" {
-		return agent.ToolResult{Status: "not_connected"}, err
-	}
-	courses, err := a.store.BingyanCourses(ctx, binding)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
-	count := min(len(courses), 20)
-	items := make([]map[string]string, 0, count)
-	for _, course := range courses[:count] {
-		items = append(items, map[string]string{"name": course.Name, "term": course.Term})
+	manual, err := a.store.ManualCourses(ctx, userID)
+	if err != nil {
+		return agent.ToolResult{}, err
 	}
-	return agent.ToolResult{Data: map[string]any{"courses": items, "total": len(courses)}}, nil
+	connected := binding.Status == "connected"
+	total := len(manual)
+	items := make([]map[string]any, 0, 20)
+	for _, course := range manual {
+		if len(items) == 20 {
+			break
+		}
+		items = append(items, map[string]any{"name": course.Name, "term": course.Term, "credits": course.Credits, "source": "manual"})
+	}
+	if connected {
+		courses, err := a.store.BingyanCourses(ctx, binding)
+		if err != nil {
+			return agent.ToolResult{}, err
+		}
+		total += len(courses)
+		for _, course := range courses {
+			if len(items) == 20 {
+				break
+			}
+			items = append(items, map[string]any{"name": course.Name, "term": course.Term, "source": "bingyan"})
+		}
+	}
+	return agent.ToolResult{Data: map[string]any{
+		"courses": items, "total": total, "bingyanConnected": connected, "manualCount": len(manual),
+	}}, nil
 }
 
 func (a *api) aiSchedule(ctx context.Context, userID int64) (agent.ToolResult, error) {
