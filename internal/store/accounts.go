@@ -16,16 +16,18 @@ var (
 	ErrInvalidUsername  = errors.New("昵称须为 2–20 个字符")
 	ErrInvalidPassword  = errors.New("密码须至少 6 个字符，且不超过 72 字节")
 	ErrUsernameInUse    = errors.New("昵称已注册")
+	ErrAccountDisabled  = errors.New("account disabled")
 	ErrCredentials      = errors.New("invalid username or password")
 	ErrInvalidCourseKey = errors.New("课程标识不合法")
 )
 
 type User struct {
-	ID        int64     `json:"id"`
-	Username  string    `json:"username"`
-	Key       string    `json:"-"`
-	CreatedAt time.Time `json:"-"`
-	Role      string    `json:"-"`
+	AccessVersion int64     `json:"-"`
+	ID            int64     `json:"id"`
+	Username      string    `json:"username"`
+	Key           string    `json:"-"`
+	CreatedAt     time.Time `json:"-"`
+	Role          string    `json:"-"`
 }
 
 func ValidateCredentials(nickname, password string) error {
@@ -48,7 +50,7 @@ func (s *Store) CreateUser(ctx context.Context, nickname, password string) (User
 	}
 	user, err := scanUser(s.db.QueryRowContext(ctx, `INSERT INTO users (username, password_hash, account_key, created_at)
 		VALUES (?, ?, ?, unixepoch()) ON CONFLICT (username COLLATE NOCASE) DO NOTHING
-		RETURNING id, username, account_key, created_at, role`, strings.TrimSpace(nickname), hash, "acc_"+rand.Text()))
+		RETURNING id, username, account_key, created_at, role, access_version`, strings.TrimSpace(nickname), hash, "acc_"+rand.Text()))
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrUsernameInUse
 	}
@@ -64,10 +66,10 @@ func (s *Store) Authenticate(ctx context.Context, username, password string) (Us
 	var user User
 	var hash []byte
 	var createdAt int64
-	var legacy bool
-	err := s.db.QueryRowContext(ctx, `SELECT id, username, account_key, created_at, password_hash, legacy_credentials, role
+	var legacy, disabled bool
+	err := s.db.QueryRowContext(ctx, `SELECT id, username, account_key, created_at, password_hash, legacy_credentials, role, access_version, disabled
 		FROM users WHERE username = ? COLLATE NOCASE`, username).
-		Scan(&user.ID, &user.Username, &user.Key, &createdAt, &hash, &legacy, &user.Role)
+		Scan(&user.ID, &user.Username, &user.Key, &createdAt, &hash, &legacy, &user.Role, &user.AccessVersion, &disabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Run the same bcrypt work for missing and existing accounts.
 		hash = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
@@ -82,25 +84,28 @@ func (s *Store) Authenticate(ctx context.Context, username, password string) (Us
 	if !matches {
 		return User{}, ErrCredentials
 	}
+	if disabled {
+		return User{}, ErrAccountDisabled
+	}
 	user.CreatedAt = time.Unix(createdAt, 0)
 	return user, nil
 }
 
 func (s *Store) UserByKey(ctx context.Context, key string) (User, error) {
-	return scanUser(s.db.QueryRowContext(ctx, `SELECT id, username, account_key, created_at, role
-		FROM users WHERE account_key = ?`, key))
+	return scanUser(s.db.QueryRowContext(ctx, `SELECT id, username, account_key, created_at, role, access_version
+		FROM users WHERE account_key = ? AND disabled=0`, key))
 }
 
 func (s *Store) SessionUser(ctx context.Context, hash []byte, now time.Time) (User, error) {
-	return scanUser(s.db.QueryRowContext(ctx, `SELECT users.id, users.username, users.account_key, users.created_at, users.role FROM sessions
+	return scanUser(s.db.QueryRowContext(ctx, `SELECT users.id, users.username, users.account_key, users.created_at, users.role, users.access_version FROM sessions
 		JOIN users ON sessions.user_id = users.id
-		WHERE sessions.token_hash = ? AND sessions.expires_at > ?`, hash, now.Unix()))
+		WHERE sessions.token_hash = ? AND sessions.expires_at > ? AND users.disabled=0`, hash, now.Unix()))
 }
 
 func scanUser(row *sql.Row) (User, error) {
 	var user User
 	var createdAt int64
-	err := row.Scan(&user.ID, &user.Username, &user.Key, &createdAt, &user.Role)
+	err := row.Scan(&user.ID, &user.Username, &user.Key, &createdAt, &user.Role, &user.AccessVersion)
 	user.CreatedAt = time.Unix(createdAt, 0)
 	return user, err
 }
@@ -108,10 +113,6 @@ func scanUser(row *sql.Row) (User, error) {
 func (s *Store) DeleteSession(ctx context.Context, hash []byte) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM sessions WHERE token_hash = ?", hash)
 	return err
-}
-
-func (s *Store) SetRole(ctx context.Context, nickname, role string) error {
-	return requireAffected(s.db.ExecContext(ctx, "UPDATE users SET role = ? WHERE username = ? COLLATE NOCASE", role, nickname))
 }
 
 func (s *Store) TokenRevoked(ctx context.Context, hash []byte) (bool, error) {

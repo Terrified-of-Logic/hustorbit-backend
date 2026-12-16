@@ -124,13 +124,14 @@ func TestWorkspaceGapsAcrossAccounts(t *testing.T) {
 
 func TestCatalogReviewAndTeamPermissions(t *testing.T) {
 	db, handler := openContractServer(t, filepath.Join(t.TempDir(), "operator.db"))
-	admin := plannerToken(t, handler, "运营管理员")
+	plannerToken(t, handler, "运营管理员")
 	alice := plannerToken(t, handler, "队长甲")
 	bob := plannerToken(t, handler, "队员乙")
 	outsider := plannerToken(t, handler, "围观丙")
 	if err := db.SetRole(t.Context(), "运营管理员", "admin"); err != nil {
 		t.Fatal(err)
 	}
+	admin := loginAdminFixture(t, handler, "运营管理员")
 	edition := gapEdition(time.Now().In(beijing))
 	raw, err := json.Marshal(edition)
 	if err != nil {

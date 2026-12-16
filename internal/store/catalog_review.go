@@ -337,13 +337,13 @@ func writeCatalogPayload(ctx context.Context, tx *sql.Tx, kind string, raw json.
 	}
 }
 
-func (s *Store) CatalogAudit(ctx context.Context, kind, id string, limit int, includePayloads bool) ([]CatalogAudit, error) {
+func (s *Store) CatalogAudit(ctx context.Context, kind, id string, limit int, includePayloads, includeUsers bool) ([]CatalogAudit, error) {
 	columns := "NULL,NULL"
 	if includePayloads {
 		columns = "previous_payload,next_payload"
 	}
 	rows, err := s.db.QueryContext(ctx, "SELECT id,actor,kind,entity_id,action,created_at,"+columns+
-		" FROM catalog_audit WHERE (?='' OR kind=?) AND (?='' OR entity_id=?) ORDER BY id DESC LIMIT ?", kind, kind, id, id, limit)
+		" FROM catalog_audit WHERE (?='' OR kind=?) AND (?='' OR entity_id=?) AND (? OR kind!='users') ORDER BY id DESC LIMIT ?", kind, kind, id, id, includeUsers, limit)
 	if err != nil {
 		return nil, err
 	}

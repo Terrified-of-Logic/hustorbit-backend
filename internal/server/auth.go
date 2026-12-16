@@ -84,6 +84,10 @@ func (a *api) login(c *gin.Context) {
 		invalidCredentialField(c, err)
 		return
 	}
+	if errors.Is(err, store.ErrAccountDisabled) {
+		respondError(c, 403, "ACCOUNT_DISABLED", "账号已停用，请联系管理员")
+		return
+	}
 	if errors.Is(err, store.ErrCredentials) {
 		respondError(c, http.StatusUnauthorized, "AUTH_INVALID_CREDENTIALS", "昵称或密码错误")
 		return
@@ -96,13 +100,26 @@ func (a *api) login(c *gin.Context) {
 	a.respondWithToken(c, http.StatusOK, user)
 }
 
+type accessClaims struct {
+	jwt.RegisteredClaims
+	AccessVersion int64 `json:"av,omitempty"`
+}
+
 func (a *api) respondWithToken(c *gin.Context, status int, user store.User) {
+	if err := a.store.RecordLogin(c.Request.Context(), user); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			respondError(c, 401, "AUTH_REQUIRED", "请重新登录")
+			return
+		}
+		a.fail(c, err)
+		return
+	}
 	now := time.Now()
 	claims := jwt.RegisteredClaims{
 		ID: rand.Text(), Subject: user.Key, Issuer: tokenIssuer, IssuedAt: jwt.NewNumericDate(now),
 		ExpiresAt: jwt.NewNumericDate(now.Add(sessionTTL)),
 	}
-	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(a.signingKey)
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, accessClaims{RegisteredClaims: claims, AccessVersion: user.AccessVersion}).SignedString(a.signingKey)
 	if err != nil {
 		a.fail(c, err)
 		return
@@ -118,8 +135,8 @@ func bearerToken(c *gin.Context) string {
 	return ""
 }
 
-func (a *api) parseBearer(raw string) (jwt.RegisteredClaims, error) {
-	var claims jwt.RegisteredClaims
+func (a *api) parseBearer(raw string) (accessClaims, error) {
+	var claims accessClaims
 	_, err := jwt.ParseWithClaims(raw, &claims, func(*jwt.Token) (any, error) { return a.signingKey, nil },
 		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired(), jwt.WithIssuer(tokenIssuer))
 	return claims, err
@@ -157,6 +174,10 @@ func (a *api) requireBearer(c *gin.Context) {
 	}
 	if err != nil {
 		a.fail(c, err)
+		return
+	}
+	if claims.AccessVersion != user.AccessVersion {
+		respondError(c, 401, "AUTH_REQUIRED", "请重新登录")
 		return
 	}
 	c.Set(sessionUser, user)

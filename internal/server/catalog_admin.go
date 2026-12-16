@@ -21,6 +21,9 @@ var catalogKinds = []string{"competitions", "curricula", "policies"}
 
 func (a *api) registerAdminRoutes(account *gin.RouterGroup) {
 	admin := account.Group("/admin", a.requireBearer, requireOperator)
+	admin.GET("/overview", a.adminOverview)
+	admin.GET("/users", requireAdmin, a.adminUsers)
+	admin.PATCH("/users/:id", requireAdmin, a.adminManageUser)
 	admin.GET("/leads", a.adminLeads)
 	admin.PUT("/leads/:id", a.adminReviewLead)
 	admin.GET("/audit", a.adminAudit)
@@ -55,16 +58,25 @@ func (a *api) adminCatalog(c *gin.Context) {
 	// Keep list responses bounded by sending full JSON only on the detail route.
 	summary := func(item store.CatalogItem) gin.H {
 		var labels struct {
-			Name    string `json:"name"`
-			Major   string `json:"major"`
-			College string `json:"college"`
+			Name       string `json:"name"`
+			Edition    string `json:"edition"`
+			Level      string `json:"level"`
+			VerifiedOn string `json:"verified_on"`
+			Major      string `json:"major"`
+			College    string `json:"college"`
 		}
 		_ = json.Unmarshal(item.Payload, &labels)
 		text := strings.Trim(strings.Join([]string{labels.Name, labels.College, labels.Major}, " "), " ")
 		if text == "" {
 			text = item.ID
 		}
-		return gin.H{"id": item.ID, "status": item.Status, "title": text}
+		row := gin.H{"id": item.ID, "status": item.Status, "title": text}
+		if kind == "competitions" {
+			row["edition"] = labels.Edition
+			row["level"] = labels.Level
+			row["verifiedOn"] = labels.VerifiedOn
+		}
+		return row
 	}
 	live, reviews := []gin.H{}, []gin.H{}
 	for _, item := range items {
@@ -88,7 +100,7 @@ func (a *api) adminCatalogItem(c *gin.Context) {
 	if a.academicError(c, err, "内容不存在") {
 		return
 	}
-	history, err := a.store.CatalogAudit(c.Request.Context(), kind, id, 15, false)
+	history, err := a.store.CatalogAudit(c.Request.Context(), kind, id, 15, false, false)
 	if err != nil {
 		a.fail(c, err)
 		return
@@ -219,7 +231,7 @@ func (a *api) adminError(c *gin.Context, err error) bool {
 }
 
 func (a *api) adminAudit(c *gin.Context) {
-	items, err := a.store.CatalogAudit(c.Request.Context(), c.Query("kind"), c.Query("id"), 100, false)
+	items, err := a.store.CatalogAudit(c.Request.Context(), c.Query("kind"), c.Query("id"), 100, false, currentUser(c).Role == "admin")
 	if err != nil {
 		a.fail(c, err)
 		return
